@@ -1,0 +1,11 @@
+# build outputs
+runtime/build/
+runtime/*.elf
+runtime/*.3dsx
+runtime/*.cia
+runtime/*.smdh
+runtime/*.map
+runtime/host/build/
+*.pdb
+bin/
+obj/

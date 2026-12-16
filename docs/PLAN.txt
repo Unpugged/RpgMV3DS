@@ -1,0 +1,270 @@
+GAMEPLAN: RPG Maker MV games on a real New 3DS XL (RpgPug + RpgMV3DS)
+Agreed 2026-12-15.
+==========================================================================
+
+GOAL
+----
+Run RPG Maker MV games on a real New 3DS XL as installed CIAs, packaged by
+RpgPug, the same way VX Ace games run on VxAce3DS. First target, as with
+LonaRPG: reach the title screen and its music on hardware. Then playable,
+then fast.
+
+Same standing rules as VX Ace: everything general, never modify game files,
+one change per hardware test, every test CIA gets a row in TEST_RESULTS.md.
+
+MZ is out of scope for now, but nothing below should rule it out
+(MZ = PIXI v5 + modern JS classes; same overall shape).
+
+
+1. WHAT THE TEST GAMES NEED (surveyed 2026-12-15)
+--------------------------------------------------
+Games A-C are three other MV 1.6 games used for the survey.
+
+                         Game A   Fear&Hunger  Game B            Game C
+MV version               1.6.2    1.6.0        1.6.2             1.6.1
+Active plugins           43       48           58                136
+Plugin JS                1.5 MB   2.3 MB       3.2 MB            5.5 MB
+Database JSON at boot    1.7 MB   20 MB        72 MB (!)         19 MB
+Biggest map              0.2 MB   2 MB         13.6 MB           4.9 MB
+Encrypted img/audio      no       yes          audio only        ?
+Plugins using eval /
+  new Function           8        25           25                37
+Plugins with modern JS
+  (let/const, =>, class) some     some         many              many
+PIXI filters (shaders)   0        1            0                 5
+Raw WebGL                2        2            3                 3
+require() (node.js)      2        11           7                 19
+
+Notes:
+- Game B loads 61 MB of CommonEvents.json at boot. Parsed into
+  JavaScript objects that is several times bigger than the 3DS has, so the
+  database needs a different loading strategy (see 4).
+- eval / new Function are common, so the JS engine on the console must keep
+  its compiler. Precompiled bytecode is a speed-up, not a replacement.
+- Game A is the lightest, but it has UltraMode7 (WebGL shader) and
+  TerraxLighting (heavy canvas lighting). Both will need special handling.
+
+
+2. ARCHITECTURE: WHAT RUNS WHERE
+--------------------------------
+An MV game is three layers:
+  a) Game logic: rpg_managers/objects/scenes/sprites/windows.js + plugins.
+  b) rpg_core.js: Bitmap, Sprite, Tilemap, Window, Graphics, Input.
+  c) The browser underneath: PIXI.js v4 on WebGL, HTML canvas (text, pixel
+     work), WebAudio, document, XMLHttpRequest, localStorage, node's fs.
+
+Plugins constantly replace methods inside rpg_core.js and reach into PIXI and
+bitmap._context directly. So:
+
+  - Layers a) and b) stay as the game's own JS, unchanged.
+  - Layer c) is replaced by a native "fake browser" written in C.
+
+JS engine: QuickJS (the maintained quickjs-ng fork). Small, modern JS
+support, has a bytecode compiler, has been built for ARM11 before.
+(Duktape is ES5-only; too many plugins use newer syntax.)
+
+The native fake browser:
+  - PIXI v4 subset: Container, Sprite, TilingSprite, Texture, BaseTexture,
+    Rectangle, Point, Graphics (basic shapes), blend modes, and the scene
+    tree drawn by citro3d. The real pixi.js is not run; it would be far too
+    slow in an interpreter.
+  - Canvas 2D on Bitmap: drawImage, fillRect, clearRect, fillText and
+    strokeText (outlined text), gradients, globalAlpha,
+    globalCompositeOperation, getImageData/putImageData. Builds on
+    VxAce3DS's bitmap.c, text.c, png.c.
+  - Audio: WebAudio + HTML5 Audio objects over VxAce3DS's Vorbis/MP3 decoders.
+  - Input: keyboard/gamepad events fed from the 3DS buttons, touch screen as
+    mouse/touch. Reuse controls.c and ctlpanel.c (remap panel).
+  - Stubs: window, document (createElement for canvas/video/audio, body,
+    style), XMLHttpRequest (reads the packed game archive), Image,
+    localStorage (saved to the SD card), requestAnimationFrame (driven by the
+    3DS frame loop), and require('fs' / 'path') for MV's local save mode.
+  - Not possible: custom PIXI filters / raw WebGL shaders (the 3DS GPU has
+    no programmable fragment shaders). They become no-ops, or hand-written
+    native versions for the most common ones (e.g. color/tone, blur).
+
+Later, for speed: move the hottest rpg_core paths to native code, guided by
+the profiler, while keeping their JS names so plugin overrides still apply.
+
+Reused from VxAce3DS (copied, see open decision 2): log.c, prof.c, heap.c,
+pagealloc.c, savepath.c, loadscreen.c, controls.c, ctlpanel.c, worker.c,
+the image and audio decoders, the memory raise to 124 MB at boot.
+
+
+3. CONVERTER WORK (RpgPug.Core, C#)
+-----------------------------------
+Done at build time on the PC, so the console does less:
+  - Detect MV (already exists) and mark it supported once the runtime works.
+  - Decrypt .rpgmvp / .rpgmvo / .rpgmvm with the key in System.json (the
+    same scheme in every MV game). Ship plain PNG/OGG/M4A.
+  - Pack www/ into one archive with an index. Many small SD files are very
+    slow on hardware (Game B has 27,000 PNGs).
+  - Precompile every JS file to QuickJS bytecode (host qjsc built from the
+    same QuickJS version as the runtime).
+  - Database preparation for the lazy loading in 4.
+  - Movies through the existing MovieConverter.
+  - Program ID and SD folder separate from VxAce3DS
+    (e.g. sdmc:/rpgcia/rpgmv3ds/).
+  - Later: pre-convert images to a GPU-ready format to skip PNG decoding.
+
+
+4. MEMORY PLAN (the biggest risk)
+---------------------------------
+Budget, from VxAce3DS on this console: ~124 MB after the memory raise,
+32 MB of it graphics (linear) memory.
+
+  - Database: MV parses every data/*.json file at boot and keeps it all.
+    For Fear & Hunger and Game C (~20 MB of JSON) that may fit;
+    Game B (72 MB) cannot. Plan: the converter splits large
+    database arrays (CommonEvents, Troops, ...) into one record each, and
+    the runtime hands the game an array whose entries are parsed the first
+    time they are read, and can be dropped again when unused. The game
+    sees a normal array. This is general and changes no game files.
+  - Maps: loaded one at a time by the game already; a 13.6 MB map JSON
+    still needs a lean native JSON parser.
+  - Images: a texture cache with eviction, like VxAce3DS's bitmap eviction.
+    MV's own ImageCache also has a size limit we can lower.
+  - Measure first: milestone 2 logs heap use after each database file.
+
+
+5. SPEED PLAN
+-------------
+  - Bytecode precompile (startup).
+  - Profile early with prof.c; the VX Ace lesson was that script speed, not
+    drawing, was the bottleneck.
+  - Native hot paths after profiling (likely: Tilemap, Window drawing,
+    Bitmap text, sprite updates).
+  - A JIT like VxAce3DS's mruby one is possible later but not planned.
+  - Frame skipping stays a last resort; ask first.
+
+
+6. MILESTONES (each one has a log line that proves it)
+-------------------------------------------------------
+  M0  Repo + submodule set up; RpgPug packages an MV game into a CIA that
+      boots the new runtime and writes the BUILD: line to log.txt.
+  M1  QuickJS runs on Azahar and hardware: "hello" in log.txt, plus a small
+      timing benchmark to compare JS speed against mruby.
+  M2  All engine JS and all plugins load without exceptions (stubs log
+      every missing API they are asked for). Heap use logged per data file.
+      A PC build of the JS side makes this loop seconds, not 20 minutes.
+  M3  The title screen renders on the top screen.
+  M4  The title music plays. (The standing target.)
+  M5  New Game: the first map, walking, a message window.
+  M6  Speed work with the profiler; then the other three games.
+
+Test game: Fear & Hunger (decided 2026-12-15). Heavier than Game A, but it
+exercises decryption, PIXI filters, movies, a Steam plugin (greenworks.js,
+needs a stub), and 20 MB of database at boot. 3.2 MB of JS in total, and
+eval() appears 274 times (notetags, formulas, plugin parameters).
+
+
+7. KNOWN RISKS / WON'T WORK AT FIRST
+------------------------------------
+  - JS speed: may be slower than mruby per frame. M1's benchmark tells us
+    early whether this is viable.
+  - Shaders: UltraMode7 (Game A), PIXI filters (Fear & Hunger, Demons
+    Roots) will not render as on PC until replaced natively.
+  - TerraxLighting-style plugins redraw a full-screen canvas every frame.
+  - Video playback: depends on MovieConverter output and a player.
+  - Plugins that check for NW.js or desktop-only features.
+
+
+8. REPO AND PROCESS
+-------------------
+  - RpgMV3DS (https://github.com/Unpugged/RpgMV3DS, public, empty today)
+    becomes a submodule of RpgPug at RpgPug/RpgMV3DS.
+  - Layout mirrors VxAce3DS: runtime/ (build.sh, Makefile, source/,
+    third_party/quickjs-ng as a submodule), TEST_RESULTS.md, README, license.
+  - Work on a branch (mv-runtime) in both repos; push RpgMV3DS first, then
+    the submodule bump in RpgPug.
+  - package-test.sh learns MV; test labels like mv-fixN-<game>.
+  - COURSE OF ACTION.txt gets an MV section once this plan is agreed.
+
+
+9. OPEN DECISIONS
+-----------------
+  1. DECIDED: Fear & Hunger is the test game.
+  2. DECIDED: copy the shared code from VxAce3DS for now. Revisit a shared
+     submodule only once a game loads (see 11).
+  3. DECIDED: the architecture in 2 (game JS unchanged on a native fake
+     browser).
+  4. DECIDED: plain `git commit` as the user, no co-author line, in every
+     repo. It should look as if the user is committing.
+  5. DECIDED: QuickJS-ng on a quickjs branch, made ours step by step. A
+     brand-new micro JS engine only as a last resort (see 10).
+
+
+10. JS ENGINE: QUICKJS-NG OR OUR OWN?
+-------------------------------------
+What the games require (Fear & Hunger, measured): it can't be a "micro"
+subset, because plugins are arbitrary third-party code.
+  - eval() at runtime (274 uses) and new Function: a full parser and
+    compiler on the console, not only precompiled bytecode.
+  - Full ES5: prototypes, closures, Object.defineProperty getters (MV's own
+    Game_BattlerBase hp/mp), .apply(this, arguments) (202 uses: the
+    plugin aliasing pattern, so a hot path), labeled loops, sloppy-mode
+    quirks, arguments objects.
+  - Parts of ES6: let/const, arrow functions, classes, template strings,
+    spread, Map/Set, Symbol (pixi), typed arrays (decryption, audio).
+  - A complete RegExp engine (202 regex uses, notetag parsing with
+    Japanese text), JSON, Date, Math, number-to-string exactly as browsers
+    do it (toFixed, shortest round-trip printing), UTF-16 strings.
+  - A garbage collector that handles 20+ MB of live data in ~124 MB.
+
+Size for scale: QuickJS is ~70,000 lines of C and passes nearly all of the
+official test suite; Duktape ~100,000. Tiny engines (mJS, Elk, ~5,000) skip
+most of the list above and would not run these plugins.
+
+Own engine, honestly:
+  - Weeks just to reach "all Fear & Hunger JS loads", and a long tail
+    after that: each game hits a different missing corner (a regex flag,
+    a property-order rule, a number format) and breaks in subtle ways.
+  - Where it could win: speed and memory. We would design objects for MV's
+    patterns from the start (hidden classes + inline caches, compact
+    objects, an ARM11 JIT like VxAce3DS's mruby JIT, the lazy database
+    built into the engine).
+
+Recommended path: start on QuickJS-ng, and make it ours step by step.
+  1. QuickJS-ng gets us to M2-M4 fast and gives a working baseline.
+  2. M1's benchmark plus the profiler show where time actually goes.
+  3. We fork it (our own copy, like mruby-local.patch) and speed up what the
+     profile shows: inline caches, faster .apply/arguments, compact
+     objects, then a JIT on its bytecode (the mruby JIT experience applies).
+  4. If QuickJS's design turns out to be the wall, we write our own engine
+     then, with QuickJS as the reference: run the same script on both and
+     compare results, which catches the subtle bugs early.
+This keeps the door open for a custom engine without betting the first
+milestones on it.
+
+
+11. SHARED CODE WITH VXACE3DS: HOW MUCH OVERLAP?
+------------------------------------------------
+VxAce3DS runtime: ~15,000 lines of C + ~2,900 lines of Ruby. Measured by
+how tied each file is to mruby:
+
+  Shareable as-is (~3,300 lines, no mruby):
+    controls, ctlpanel (touch remap panel), heap, pagealloc, worker,
+    savepath, log, loadscreen, pgo, files (SD reads with retries),
+    statcache, png, input timing, mp3/vorbis decoder wrappers.
+  Shareable after splitting the engine part from the mruby binding
+  (~4,500 lines):
+    graphics.c (renderer, citro3d, screen modes: mostly engine-neutral),
+    audio.c (mixer + streaming vs the Audio module binding),
+    bitmap.c (pixel ops, blending), text.c (font rendering),
+    movie.c, prof.c (sampler vs Ruby call stacks), main.c (boot, memory
+    raise).
+  VX Ace only (~7,000 lines + all Ruby):
+    jit, marshal, io, ruby.c, types, table, keyscript, json (builds mruby
+    objects), tilemap and sprite (RGSS semantics; MV's tilemap lives in
+    rpg_core.js on top of PIXI, so it doesn't carry over).
+
+So about half the C is reusable, and most of that half needs a split
+first. A shared submodule ("3ds-common") would mean:
+  + one fix (controls, panel, memory raise, SD reads) reaches both games
+  - three repos to push in order (common, then the runtime, then RpgPug)
+  - splitting audio/graphics/bitmap touches stable v3 (needs a hardware
+    retest of VX Ace)
+  - the two runtimes may want different versions of the shared code
+Suggestion: copy the as-is files now (no risk to v3). Once MV reaches M4,
+extract the files both still use unchanged into a shared submodule, then
+do the splits one at a time with VX Ace retests.
