@@ -5,6 +5,13 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- **Stable checkpoint `stable-mv-v1`** (emulator only): Fear & Hunger loads a save, gets through the
+  last intro events and **the player walks** on the first real map (Map074, in the fortress), at
+  about 0.2 fps in Azahar. (The "first map" in the entries below is the intro's cutscene map, Map073.)
+- The malloc heap no longer runs out of room when a big block sits right above it: sbrk carries on in
+  the biggest free stretch above (newlib's malloc takes its heap in pieces), so the free gaps among
+  big blocks serve small ones too. Big blocks take the smallest free stretch that holds them, so fewer
+  gaps open up. Map074 used to stop with "UnknownError null" (QuickJS out of memory with 4-9 MB free).
 - QuickJS (quickjs-local.patch): regexps that start with a character skip ahead to it, and fail at
   once when the string doesn't have it (`re.exec` 15 -> 6 us on short strings); short integer
   strings like `'0x1f'` convert to numbers without the full-precision parser (1.8 us). Fear & Hunger's

@@ -440,7 +440,7 @@ static JSValue js_rt_memory(JSContext* c, JSValueConst this_val, int argc, JSVal
 	JS_SetPropertyStr(c, res, "heapUsed", JS_NewInt64(c, (int64_t)heap_used()));
 	struct mallinfo mi = mallinfo();
 	JS_SetPropertyStr(c, res, "heapFree", JS_NewInt64(c, (int64_t)mi.fordblks));   /* gaps inside the heap */
-	JS_SetPropertyStr(c, res, "heapTop", JS_NewInt64(c, (int64_t)(OS_HEAP_AREA_BEGIN + __ctru_heap_size)));
+	JS_SetPropertyStr(c, res, "heapTop", JS_NewInt64(c, (int64_t)heap_top()));
 	JS_SetPropertyStr(c, res, "pagesLowest", JS_NewInt64(c, (int64_t)pagealloc_lowest()));
 	JS_SetPropertyStr(c, res, "pagesMapped", JS_NewInt64(c, (int64_t)pagealloc_mapped()));
 	JS_SetPropertyStr(c, res, "appFree", JS_NewInt64(c, (int64_t)osGetMemRegionFree(MEMREGION_APPLICATION)));
@@ -546,7 +546,7 @@ void log_alloc_failure(const char* who, size_t n)
 	struct mallinfo mi = mallinfo();
 	log_printf("allocation failed (%s): %u bytes; app free %u KB, heap gaps %u KB (largest?), heap up to %08lx, big blocks from %08lx (%u KB mapped)\n",
 		who, (unsigned)n, (unsigned)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024), (unsigned)(mi.fordblks / 1024),
-		(unsigned long)(OS_HEAP_AREA_BEGIN + __ctru_heap_size), (unsigned long)pagealloc_lowest(), (unsigned)(pagealloc_mapped() / 1024));
+		(unsigned long)heap_top(), (unsigned long)pagealloc_lowest(), (unsigned)(pagealloc_mapped() / 1024));
 }
 
 static void* js_mem_malloc(void* opaque, size_t n)

@@ -4,9 +4,11 @@
  * multi-megabyte image buffers among millions of small script objects, and after a while the heap
  * is half empty yet has no hole big enough for the next image. So malloc, calloc, realloc and free
  * are wrapped (the linker's --wrap): blocks of BIG_MIN bytes or more are mapped page by page with
- * svcControlMemory, from the end of the heap's address space down (heap.c), and freeing one returns its pages
- * to the system. Physical memory never fragments; only addresses can, and there are more of those
- * than memory. Small blocks, and big ones when no pages are left, still come from the heap. */
+ * svcControlMemory, and freeing one returns its pages to the system, so physical memory never
+ * fragments. Addresses can: a block goes in the smallest free stretch that holds it, from the top of
+ * the heap's address space down, and heap.c's malloc heap grows up from the bottom and moves on to a
+ * free stretch when a block is in its way. Small blocks, and big ones when no pages are left, still
+ * come from the heap. */
 
 #include <3ds.h>
 #include <malloc.h>
@@ -26,22 +28,29 @@ void __real_free(void* p);
 #define HEADER 16u              /* keeps the 8-byte alignment malloc promises, and then some */
 #define AREA_PAGES ((HEAP_AREA_END - OS_HEAP_AREA_BEGIN) / PAGE)
 
-static uint32_t used_map[AREA_PAGES / 32];   /* one bit per page of address space */
+static uint32_t used_map[AREA_PAGES / 32];   /* one bit per page of address space: taken by a big block or the heap */
+static uint32_t big_map[AREA_PAGES / 32];    /* taken by a big block */
 static size_t mapped_bytes, peak_bytes;
 static int live_small;   /* bytes in heap (not page) blocks; strdup and friends skip the wrappers, so it drifts a little */
 static LightLock lock;
 static bool ready;
 
 static bool page_used(u32 i) { return used_map[i >> 5] & (1u << (i & 31)); }
-static void mark(u32 first, u32 n, bool used)
+static void set_bits(uint32_t* map, u32 first, u32 n, bool on)
 {
 	for (u32 i = first; i < first + n; i++)
-		if (used) used_map[i >> 5] |= 1u << (i & 31);
-		else used_map[i >> 5] &= ~(1u << (i & 31));
+		if (on) map[i >> 5] |= 1u << (i & 31);
+		else map[i >> 5] &= ~(1u << (i & 31));
+}
+static void mark(u32 first, u32 n, bool used)
+{
+	set_bits(used_map, first, n, used);
+	set_bits(big_map, first, n, used);
 }
 
 static void init(void)
 {
+	if (ready) return;
 	LightLock_Init(&lock);
 	ready = true;
 }
@@ -49,20 +58,32 @@ static void init(void)
 static bool in_area(const void* p)
 {
 	u32 a = (u32)(uintptr_t)p;
-	return ready && a >= heap_top() && a < HEAP_AREA_END;
+	if (!ready || a < OS_HEAP_AREA_BEGIN || a >= HEAP_AREA_END) return false;
+	u32 i = (a - OS_HEAP_AREA_BEGIN) / PAGE;
+	return big_map[i >> 5] & (1u << (i & 31));
 }
 
-/* Highest run of n free pages above the malloc heap, or -1. */
+/* The best run of n free pages: the smallest free stretch that holds them (so that a small block
+ * doesn't split a big hole), and of those the highest; the block goes at the stretch's top end.
+ * Returns the first page, or -1. */
 static int find_run(u32 n)
 {
-	int run = 0, floor = (int)((heap_mapped() + PAGE - 1) / PAGE);
-	for (int i = AREA_PAGES - 1; i >= floor; i--)
+	int best = -1;
+	u32 best_len = 0, run = 0;
+	for (int i = AREA_PAGES - 1; i >= -1; i--)
 	{
-		if ((i & 31) == 31 && used_map[i >> 5] == 0xFFFFFFFFu) { run = 0; i -= 31; continue; }
-		if (page_used((u32)i)) { run = 0; continue; }
-		if (++run == (int)n) return i;
+		if (i >= 0 && (i & 31) == 31 && run == 0 && used_map[i >> 5] == 0xFFFFFFFFu) { i -= 31; continue; }
+		if (i >= 0 && !page_used((u32)i)) { run++; continue; }
+		/* a free stretch from i + 1 up to i + run just ended */
+		if (run >= n && (best < 0 || run < best_len))
+		{
+			best_len = run;
+			best = i + 1 + (int)(run - n);
+			if (run == n) break;
+		}
+		run = 0;
 	}
-	return -1;
+	return best;
 }
 
 static bool map_pages(u32 first, u32 n)
@@ -92,7 +113,7 @@ static u32 first_page_of(void* p) { return ((u32)(uintptr_t)p - HEADER - OS_HEAP
 
 static void* big_alloc(size_t size)
 {
-	if (!ready) init();
+	init();
 	if (size > HEAP_AREA_END - OS_HEAP_AREA_BEGIN) return NULL;
 	u32 n = pages_for(size);
 	LightLock_Lock(&lock);
@@ -222,6 +243,31 @@ size_t pagealloc_live(void)
 u32 pagealloc_lowest(void)
 {
 	for (u32 i = 0; i < AREA_PAGES; i++)
-		if (page_used(i)) return OS_HEAP_AREA_BEGIN + i * PAGE;
+		if (big_map[i >> 5] & (1u << (i & 31))) return OS_HEAP_AREA_BEGIN + i * PAGE;
 	return HEAP_AREA_END;
+}
+
+void pagealloc_heap_pages(u32 start, u32 end, bool used)
+{
+	init();
+	if (end <= start) return;
+	LightLock_Lock(&lock);
+	set_bits(used_map, (start - OS_HEAP_AREA_BEGIN) / PAGE, (end - start) / PAGE, used);
+	LightLock_Unlock(&lock);
+}
+
+u32 pagealloc_free_run(u32 above, size_t bytes)
+{
+	init();
+	u32 need = (u32)((bytes + PAGE - 1) / PAGE), best_len = 0, run = 0;
+	int lowest = (int)((above - OS_HEAP_AREA_BEGIN + PAGE - 1) / PAGE), best = -1;
+	LightLock_Lock(&lock);
+	for (int i = AREA_PAGES - 1; i >= lowest - 1; i--)
+	{
+		if (i >= lowest && !page_used((u32)i)) { run++; continue; }
+		if (run >= need && run > best_len) { best_len = run; best = i + 1; }
+		run = 0;
+	}
+	LightLock_Unlock(&lock);
+	return best < 0 ? 0 : OS_HEAP_AREA_BEGIN + (u32)best * PAGE;
 }
