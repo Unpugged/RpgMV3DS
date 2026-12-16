@@ -1,0 +1,179 @@
+/* A malloc heap that grows on demand.
+ *
+ * libctru maps the whole malloc heap at boot, so its size has to be fixed up front, and so does
+ * what is left for pagealloc.c's big blocks. Neither split works for an RPG Maker game: preloading maps
+ * needs lots of small Ruby objects, while drawing characters needs lots of big pixel buffers, and
+ * a fixed split runs out on one side while the other side has memory to spare.
+ *
+ * So the heap maps physical pages as sbrk grows up from OS_HEAP_AREA_BEGIN, and pagealloc places its
+ * blocks from the top of the same 126 MB of addresses down. Both draw on the same physical memory, and
+ * whichever needs it gets it. When sbrk can't map more (no memory, or one of pagealloc's blocks is in
+ * the way; the kernel refuses both), malloc fails and the caller can evict cached bitmaps and retry. */
+
+#include <3ds.h>
+#include <errno.h>
+#include <malloc.h>
+#include <reent.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "heap.h"
+
+#define CHUNK (512u * 1024)        /* grow in steps this size when possible */
+#define INITIAL (4u * 1024 * 1024) /* covers the main thread's stack and argv, carved out at boot */
+#define KEEP (1u * 1024 * 1024)    /* mapped-but-unused slack kept when the heap shrinks */
+#define PAGE 0x1000u
+
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap, __ctru_linear_heap_size;
+
+void mappableInit(u32 addrMin, u32 addrMax);
+
+u32 heap_linear_wanted;
+HeapRaise heap_raise;
+
+#define FULL_APP (124u * 1024 * 1024)
+#define BIG_LINEAR (32u * 1024 * 1024)  /* linear heap when the full 124 MB is ours */
+
+/* On a New 3DS, Luma's process manager starts apps that ask for the 124 MB mode (memory type 6)
+ * in that kernel layout, but when Home Menu launches them with its "Old 3DS app memory" flag it
+ * caps the application resource limit at 64 MB, and the other 60 MB of the region sit unused.
+ * The app may set its own resource limit (SetResourceLimitValues is in the RSF's SVC list), the
+ * same call pm makes: the low half of the value is the commit limit, the high half is what Luma
+ * writes to the shared config's application memory size. This runs here, before the linear heap
+ * is allocated, so that the linear heap can be sized from the result. Memory types 6-8 only exist
+ * on a New 3DS, so no service (APT) is needed to tell. */
+static void raise_app_memory(void)
+{
+	if (osGetApplicationMemType() != 6) return;
+	u32 before = osGetMemRegionSize(MEMREGION_APPLICATION);
+	if (before >= FULL_APP) return;
+	heap_raise.tried = true;
+	heap_raise.region_before = before;
+
+	Handle limit;
+	heap_raise.rc = svcGetResourceLimit(&limit, CUR_PROCESS_HANDLE);
+	if (R_FAILED(heap_raise.rc)) return;
+	ResourceLimitType type = RESLIMIT_COMMIT;
+	s64 old_limit = 0, new_limit = 0, value = (s64)(FULL_APP | ((u64)FULL_APP << 32));
+	svcGetResourceLimitLimitValues(&old_limit, limit, &type, 1);
+	heap_raise.rc = svcSetResourceLimitValues(limit, &type, &value, 1);
+	svcGetResourceLimitLimitValues(&new_limit, limit, &type, 1);
+	svcCloseHandle(limit);
+	heap_raise.old_limit = (u32)old_limit;
+	heap_raise.new_limit = (u32)new_limit;
+	heap_raise.region_after = osGetMemRegionSize(MEMREGION_APPLICATION);
+}
+
+static u32 mapped_end;   /* first unmapped address after the heap */
+static char* brk;
+
+#define GROW_FREELY (24u * 1024 * 1024)   /* heap_grew: from here, */
+#define GROW_STEP (4u * 1024 * 1024)      /* every this much */
+static u32 grow_mark = OS_HEAP_AREA_BEGIN + GROW_FREELY;
+
+static u32 round_page(u32 n) { return (n + PAGE - 1) & ~(PAGE - 1); }
+
+void __system_allocateHeaps(void)
+{
+	u32 tmp;
+	raise_app_memory();
+	/* With the full 124 MB (raised or given), graphics memory can be much bigger than the size
+	 * main.c sets for the 64 MB mode. */
+	if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 100u * 1024 * 1024 && __ctru_linear_heap_size < BIG_LINEAR)
+		__ctru_linear_heap_size = BIG_LINEAR;
+
+	__ctru_heap = OS_HEAP_AREA_BEGIN;
+	if (R_FAILED(svcControlMemory(&tmp, __ctru_heap, 0, INITIAL, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+		svcBreak(USERBREAK_PANIC);
+	mapped_end = __ctru_heap + INITIAL;
+	/* __ctru_heap_size is what libctru frees at exit, so it always says how much is mapped. */
+	__ctru_heap_size = INITIAL;
+
+	/* If the linear heap can't be had at full size, take less and say so on screen (main.c)
+	 * instead of stopping here, where a failure leaves nothing but a black screen. */
+	u32 want = __ctru_linear_heap_size;
+	while (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0, 0, __ctru_linear_heap_size,
+			MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE)))
+	{
+		if (__ctru_linear_heap_size <= 4u * 1024 * 1024) svcBreak(USERBREAK_PANIC);
+		__ctru_linear_heap_size /= 2;
+	}
+	heap_linear_wanted = want;
+
+	mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+
+	fake_heap_start = (char*)__ctru_heap;
+	fake_heap_end = (char*)HEAP_AREA_END;
+}
+
+static bool grow_to(u32 end)
+{
+	u32 tmp;
+	u32 want = round_page(end);
+	u32 chunked = (end + CHUNK - 1) & ~(CHUNK - 1);
+	u32 limit = (u32)(uintptr_t)fake_heap_end;
+	if (chunked > limit) chunked = limit;
+	if (chunked > want &&
+		R_SUCCEEDED(svcControlMemory(&tmp, mapped_end, 0, chunked - mapped_end, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+		want = chunked;
+	else if (R_FAILED(svcControlMemory(&tmp, mapped_end, 0, want - mapped_end, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+		return false;
+	mapped_end = want;
+	__ctru_heap_size = mapped_end - __ctru_heap;
+	return true;
+}
+
+static void shrink_to(u32 end)
+{
+	u32 tmp;
+	u32 keep = round_page(end + KEEP);
+	if (keep >= mapped_end) return;
+	svcControlMemory(&tmp, keep, 0, mapped_end - keep, MEMOP_FREE, 0);
+	mapped_end = keep;
+	__ctru_heap_size = mapped_end - __ctru_heap;
+}
+
+void* _sbrk_r(struct _reent* r, ptrdiff_t incr)
+{
+	/* fake_heap_start has moved past the stack and argv by now. */
+	if (!brk) brk = fake_heap_start;
+	char* old = brk;
+	char* next = brk + incr;
+	if (next > fake_heap_end || next < fake_heap_start)
+	{
+		r->_errno = ENOMEM;
+		return (void*)-1;
+	}
+	u32 end = (u32)(uintptr_t)next;
+	if (end > mapped_end && !grow_to(end))
+	{
+		r->_errno = ENOMEM;
+		return (void*)-1;
+	}
+	if (incr < 0) shrink_to(end);
+	brk = next;
+	return old;
+}
+
+bool heap_grew(void)
+{
+	if (heap_top() < grow_mark) return false;
+	grow_mark = heap_top() + GROW_STEP;
+	return true;
+}
+
+bool heap_would_grow(size_t bytes)
+{
+	struct mallinfo mi = mallinfo();
+	if (mi.fordblks >= bytes) return false;
+	u32 end = heap_top() + (bytes - mi.fordblks);
+	if (end <= grow_mark) return false;
+	grow_mark = end + GROW_STEP;
+	return true;
+}
+
+u32 heap_top(void) { return (u32)(uintptr_t)(brk ? brk : fake_heap_start); }
+size_t heap_mapped(void) { return mapped_end - __ctru_heap; }
+size_t heap_used(void) { return (u32)(uintptr_t)(brk ? brk : fake_heap_start) - __ctru_heap; }
