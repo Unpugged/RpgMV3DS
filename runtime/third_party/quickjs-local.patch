@@ -51,8 +51,47 @@ index d441bba..aa6af5f 100644
  
  static inline uint32_t get_u8(const uint8_t *tab)
  {
+diff --git a/libregexp.c b/libregexp.c
+index 49c474c..731995c 100644
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -3416,7 +3416,34 @@ int lre_exec(uint8_t **capture,
+         }
+     }
+ 
++    /* RpgMV3DS: when the pattern starts with a character (after the search loop that tries each
++       position), skip to the first position holding it: a match can't start anywhere before, and
++       when the string doesn't hold it at all there is no match. The test is the matcher's own
++       (char_i folds case; ASCII characters other than letters fold to themselves). */
++    if (!(re_flags & LRE_FLAG_STICKY) && s->cbuf_type != 2) {
++        const uint8_t *pc = bc_buf + RE_HEADER_LEN;
++        if (pc[0] == REOP_split_goto_first && pc[5] == REOP_any && pc[6] == REOP_goto &&
++            pc[11] == REOP_save_start && (pc[13] == REOP_char || pc[13] == REOP_char_i)) {
++            uint32_t val = get_u16(pc + 14), c;
++            bool fold = pc[13] == REOP_char_i;
++            int k = cindex;
++            for (; k < clen; k++) {
++                c = s->cbuf_type == 0 ? cbuf[k] : ((const uint16_t *)cbuf)[k];
++                if (c == val)
++                    break;
++                if (fold && (c >= 128 || (c | 0x20) - 'a' < 26) && lre_canonicalize(c, s->is_unicode) == val)
++                    break;
++            }
++            if (k >= clen) {
++                ret = 0;   /* not in the string: no match */
++                goto done;
++            }
++            cptr = cbuf + (k << s->cbuf_type);
++        }
++    }
++
+     ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
++ done:
+ 
+     if (s->stack_buf != s->static_stack_buf)
+         lre_realloc(s->opaque, s->stack_buf, 0);
 diff --git a/quickjs.c b/quickjs.c
-index 8cbc85e..b8354ac 100644
+index 8cbc85e..c4982ac 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -560,6 +560,12 @@ enum {
@@ -94,7 +133,39 @@ index 8cbc85e..b8354ac 100644
      JS_FreeValue(ctx, ctx->global_var_obj);
  
      JS_FreeValue(ctx, ctx->throw_type_error);
-@@ -49678,6 +49689,41 @@ exception:
+@@ -13999,6 +14010,31 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
+             const char *p;
+             size_t len;
+ 
++            /* RpgMV3DS: short decimal or 0x-hex integers ("12", "0x1f") without the C string and
++               the full-precision parser: exact in an int32. Anything else goes the long way. */
++            if (tag == JS_TAG_STRING) {
++                JSString *sp = JS_VALUE_GET_STRING(val);
++                if (!sp->is_wide_char && sp->len >= 1 && sp->len <= 9) {
++                    const uint8_t *c = str8(sp);
++                    uint32_t n = 0, i = 0, l = sp->len, ok = 1;
++                    if (l >= 3 && c[0] == '0' && (c[1] == 'x' || c[1] == 'X')) {
++                        for (i = 2; i < l; i++) {
++                            int d = from_hex(c[i]);
++                            if (d < 0) { ok = 0; break; }
++                            n = n * 16 + d;
++                        }
++                    } else {
++                        for (i = 0; i < l; i++) {
++                            if (c[i] < '0' || c[i] > '9') { ok = 0; break; }
++                            n = n * 10 + (c[i] - '0');
++                        }
++                    }
++                    if (ok) {
++                        JS_FreeValue(ctx, val);
++                        return js_int32((int32_t)n);
++                    }
++                }
++            }
+             str = JS_ToCStringLen(ctx, &len, val);
+             JS_FreeValue(ctx, val);
+             if (!str)
+@@ -49678,6 +49714,41 @@ exception:
      return JS_EXCEPTION;
  }
  
@@ -136,7 +207,7 @@ index 8cbc85e..b8354ac 100644
  static JSValue js_regexp_toString(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
  {
-@@ -49888,6 +49934,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -49888,6 +49959,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
              }
          }
          index = (capture[0] - str_buf) >> shift;
@@ -155,7 +226,7 @@ index 8cbc85e..b8354ac 100644
          props[0].u.value = js_int32(capture_count); // length
          props[1].u.value = js_int32(index);         // index
          props[2].u.value = str_val;                 // input
-@@ -50127,6 +50185,14 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
+@@ -50127,6 +50210,14 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
      method = JS_GetProperty(ctx, r, JS_ATOM_exec);
      if (JS_IsException(method))
          return method;
@@ -170,7 +241,7 @@ index 8cbc85e..b8354ac 100644
      if (JS_IsFunction(ctx, method)) {
          ret = JS_CallFree(ctx, method, r, 1, &s);
          if (JS_IsException(ret))
-@@ -50175,10 +50241,7 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
+@@ -50175,10 +50266,7 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(S))
          goto exception;
  
@@ -182,7 +253,7 @@ index 8cbc85e..b8354ac 100644
      if (JS_IsException(flags))
          goto exception;
      p = JS_VALUE_GET_STRING(flags);
-@@ -50510,10 +50573,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -50510,10 +50598,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
          rp = JS_VALUE_GET_STRING(rep_val);
      }
  
@@ -194,7 +265,7 @@ index 8cbc85e..b8354ac 100644
      if (JS_IsException(flags))
          goto exception;
      p = JS_VALUE_GET_STRING(flags);
-@@ -50745,7 +50805,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -50745,7 +50830,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
      ctor = JS_SpeciesConstructor(ctx, rx, ctx->regexp_ctor);
      if (JS_IsException(ctor))
          goto exception;
@@ -203,7 +274,7 @@ index 8cbc85e..b8354ac 100644
      if (JS_IsException(flags))
          goto exception;
      strp = JS_VALUE_GET_STRING(flags);
-@@ -50851,9 +50911,60 @@ done:
+@@ -50851,9 +50936,60 @@ done:
      return A;
  }
  

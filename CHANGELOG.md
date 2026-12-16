@@ -5,6 +5,10 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- QuickJS (quickjs-local.patch): regexps that start with a character skip ahead to it, and fail at
+  once when the string doesn't have it (`re.exec` 15 -> 6 us on short strings); short integer
+  strings like `'0x1f'` convert to numbers without the full-precision parser (1.8 us). Fear & Hunger's
+  switch reads: 136 -> 65 us. Checked: 2289 regexp cases against the same patterns without the skip.
 - Faster regexps (quickjs-local.patch): match/replace/split take a plain RegExp's flags from the
   compiled regexp instead of running the flags getter, and call the built-in exec directly.
   `str.match(re)` 36.5 -> 18.9 us in Azahar; Fear & Hunger's switch reads (Olivia_MetaControls) 136 -> 101 us.

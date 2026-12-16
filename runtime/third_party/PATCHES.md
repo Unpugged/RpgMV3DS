@@ -25,3 +25,20 @@ After changing QuickJS again, regenerate the patch from `third_party/quickjs/` a
   word loads and stores, which Azahar gets wrong where they cross a page (the atom table got corrupted
   and boot hung in `JS_FreeAtomStruct`). Inline byte loads are correct everywhere and nearly as fast
   (method-call benchmark: 893 ms against 1027 with the calls and 867 with unaligned loads).
+- **Regexp flags without the getter** (`quickjs.c`: `js_regexp_flags_string`). `match`, `replace` and
+  `split` read a regexp's `flags`, and the built-in getter reads eight more properties by name. For a
+  plain RegExp (only `lastIndex` of its own, `RegExp.prototype` as prototype, the built-in getter
+  still there) the string is built from the compiled flags; any other object reads the property.
+  `JS_RegExpExec` also calls the built-in `exec` directly. `str.match(re)`: 36.5 -> 18.9 us in Azahar.
+- **First-character skip in `lre_exec`** (`libregexp.c`). A pattern that starts with a character
+  (`char`/`char_i` after the search loop, not sticky, not a surrogate-pair string) starts matching at
+  the first position holding that character, with the matcher's own case folding, and fails at once
+  when there is none. Checked against the same patterns with the skip off on 2289 cases.
+  `re.exec` on a short string without the character: 15 -> 6 us.
+- **Short integer strings to numbers** (`quickjs.c`: `JS_ToNumberHintFree`). An 8-bit string of up to
+  9 decimal digits, or `0x` with up to 7 hex digits, converts directly (exact in an int32) instead of
+  through a C string and the full-precision parser. Obfuscated plugins index their name tables with
+  `'0x1f' - 0` on every property access: 1.8 us now.
+
+Line endings: the patch is LF, so `build.sh` checks QuickJS out with `core.autocrlf=false`. A
+checkout from before that (CRLF files) makes `git diff` rewrite whole files: convert them to LF first.
