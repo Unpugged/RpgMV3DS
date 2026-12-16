@@ -24,7 +24,9 @@ After changing QuickJS again, regenerate the patch from `third_party/quickjs/` a
   Built with `-mno-unaligned-access`, GCC turned their `memcpy` into calls; without it, into unaligned
   word loads and stores, which Azahar gets wrong where they cross a page (the atom table got corrupted
   and boot hung in `JS_FreeAtomStruct`). Inline byte loads are correct everywhere and nearly as fast
-  (method-call benchmark: 893 ms against 1027 with the calls and 867 with unaligned loads).
+  (method-call benchmark: 893 ms against 1027 with the calls and 867 with unaligned loads). Loads
+  alone (inline-assembly `ldr`/`ldrh`, 2026-12-16) also hang boot in Azahar, while compiling the
+  game's scripts, though a single load across a page in a test buffer read right.
 - **Regexp flags without the getter** (`quickjs.c`: `js_regexp_flags_string`). `match`, `replace` and
   `split` read a regexp's `flags`, and the built-in getter reads eight more properties by name. For a
   plain RegExp (only `lastIndex` of its own, `RegExp.prototype` as prototype, the built-in getter
@@ -35,6 +37,20 @@ After changing QuickJS again, regenerate the patch from `third_party/quickjs/` a
   the first position holding that character, with the matcher's own case folding, and fails at once
   when there is none. Checked against the same patterns with the skip off on 2289 cases.
   `re.exec` on a short string without the character: 15 -> 6 us.
+- **Property cache** (`quickjs.c`: `js_pcache_*`, used by `get_field`, `get_field2`, `put_field`).
+  One global table remembers, per (shape, property name), where a property was found: in the object
+  itself (its index), in an object on its prototype chain, or nowhere. Each shape gets an id that is
+  never reused and changes whenever the shape changes in place (`js_shape_prepare_update`,
+  `add_shape_property`, `resize_properties`, `compact_properties`), so an entry for an object's own
+  property holds while the id matches. Entries that looked past the object also need
+  `js_proto_epoch` unchanged: it moves whenever an object used as a prototype (`is_prototype`, now
+  also set when a shape is made with it as prototype) gains, loses or changes a property or its own
+  prototype. Only plain data properties, and chains without exotic objects, are remembered; exotic
+  objects (arrays and the like) never use the cache. 8192 entries, 192 KB. Checks: `ictest.js` (39
+  cases: shadowing, deletes, getters, freeze, setPrototypeOf, polymorphic sites). A method four
+  prototypes up: 2.6 -> 1.9 us per call; Fear & Hunger's Map074: 434 -> 343 ms per logic update.
+- **Interrupt check inlined** (`js_poll_interrupts`, always_inline): GCC kept it a call, made on every
+  function call and backward jump. Loops and calls 3-8% faster.
 - **Short integer strings to numbers** (`quickjs.c`: `JS_ToNumberHintFree`). An 8-bit string of up to
   9 decimal digits, or `0x` with up to 7 hex digits, converts directly (exact in an int32) instead of
   through a C string and the full-precision parser. Obfuscated plugins index their name tables with

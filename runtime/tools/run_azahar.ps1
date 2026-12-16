@@ -36,6 +36,11 @@ public static class AzWin {
 
 $saved = "$env:APPDATA\Azahar\config\qt-config.ini.rpgmv3ds-original"
 if (Test-Path $saved) { "Note: $saved is left from an older version of this script (it held Azahar's settings from before a run)." }
+# Two runs would write the same log.txt (and the older one never sees its -Until line once the log is
+# deleted, so it keeps going). Refuse to start while an earlier run of RpgMV3DS is still up; other
+# Azahar windows (another agent's tests) are not ours and are left alone.
+$ours = Get-CimInstance Win32_Process -Filter "Name='azahar.exe'" | Where-Object { $_.CommandLine -match 'rpgmv3ds|0c79e800' }
+if ($ours) { "An earlier RpgMV3DS run is still going (Azahar process " + (($ours | ForEach-Object { $_.ProcessId }) -join ', ') + "); stop it first."; exit 1 }
 $proc = $null
 try {
     $target = "$PSScriptRoot\..\rpgmv3ds.3dsx"

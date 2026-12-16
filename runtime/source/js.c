@@ -441,6 +441,10 @@ static JSValue js_rt_memory(JSContext* c, JSValueConst this_val, int argc, JSVal
 	struct mallinfo mi = mallinfo();
 	JS_SetPropertyStr(c, res, "heapFree", JS_NewInt64(c, (int64_t)mi.fordblks));   /* gaps inside the heap */
 	JS_SetPropertyStr(c, res, "heapTop", JS_NewInt64(c, (int64_t)heap_top()));
+	uint32_t shapes, epoch;
+	JS_GetPropCacheStats(&shapes, &epoch);
+	JS_SetPropertyStr(c, res, "shapesMade", JS_NewInt64(c, shapes));
+	JS_SetPropertyStr(c, res, "protoChanges", JS_NewInt64(c, epoch));
 	JS_SetPropertyStr(c, res, "pagesLowest", JS_NewInt64(c, (int64_t)pagealloc_lowest()));
 	JS_SetPropertyStr(c, res, "pagesMapped", JS_NewInt64(c, (int64_t)pagealloc_mapped()));
 	JS_SetPropertyStr(c, res, "appFree", JS_NewInt64(c, (int64_t)osGetMemRegionFree(MEMREGION_APPLICATION)));

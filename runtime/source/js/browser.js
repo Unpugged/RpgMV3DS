@@ -39,9 +39,65 @@
     });
 
     // ---- timing ------------------------------------------------------------------------------
-    var startMs = RT.now();
+    // performance.now() is the game's clock. MV runs one logic update for each 1/60 s that passed since
+    // the last frame, up to 15 (plugins like TDDP_FluidTimestep do the same), so on a slow 3DS every
+    // frame catches up with many updates and the screen is drawn rarely. Instead the clock lets a frame
+    // advance it only as far as the game can catch up within about RT.catchUp.target ms of work (from
+    // what its updates and drawing cost lately); the rest is skipped. The game then runs slower than
+    // real time but is drawn more often, as RPG Maker's older engines do. Timers keep real time.
+    // RT.catchUp.target = 0 turns this off.
+    var startMs = RT.now(), clockSkipped = 0;
+    function realNow() { return RT.now() - startMs; }
+    var CU = RT.catchUp = {
+        target: 125,        // ms of game work per frame to aim for
+        minLogic: 50,       // ms of updates a frame may always have, however slow drawing is
+        allowed: 250,       // ms the clock may advance in the next frame
+        perUpdate: 0, drawMs: 0,    // what an update and a frame's drawing cost lately
+        updates: 0, logicMs: 0, counting: false, lastFrame: -1,
+        realMs: 0, gameMs: 0        // real time between frames, and how far the clock went (for the log)
+    };
+    // the game's clock for this frame's animation callbacks
+    function clockForFrame() {
+        var real = realNow();
+        if (CU.lastFrame >= 0) {
+            var passed = real - CU.lastFrame, skip = CU.target > 0 && passed > CU.allowed ? passed - CU.allowed : 0;
+            clockSkipped += skip;
+            CU.realMs += passed;
+            CU.gameMs += passed - skip;
+        }
+        CU.lastFrame = real;
+        CU.updates = 0;
+        CU.logicMs = 0;
+        return performance.now();
+    }
+    // after the callbacks: workMs is what they took, updates and drawing
+    function catchUpAfterFrame(workMs) {
+        if (!CU.counting) return;
+        if (CU.updates > 0) {
+            var u = CU.logicMs / CU.updates;
+            CU.perUpdate = CU.perUpdate ? CU.perUpdate * 0.7 + u * 0.3 : u;
+            var draw = Math.max(0, workMs - CU.logicMs);
+            CU.drawMs = CU.drawMs ? CU.drawMs * 0.7 + draw * 0.3 : draw;
+        }
+        if (!CU.perUpdate) return;
+        var budget = Math.max(CU.target - CU.drawMs, CU.minLogic);
+        var n = Math.max(1, Math.min(15, Math.floor(budget / CU.perUpdate)));
+        CU.allowed = n * 1000 / 60;
+    }
+    // counts MV's logic updates and their time (called once the plugins are in)
+    function countUpdates() {
+        var sm = global.SceneManager;
+        if (!sm || typeof sm.updateScene !== 'function') return;
+        var updateScene = sm.updateScene;
+        sm.updateScene = function () {
+            var t = RT.now();
+            try { return updateScene.apply(this, arguments); }
+            finally { CU.logicMs += RT.now() - t; CU.updates++; }
+        };
+        CU.counting = true;
+    }
     global.performance = {
-        now: function () { return RT.now() - startMs; },
+        now: function () { return RT.now() - startMs - clockSkipped; },
         timeOrigin: Date.now(),
         timing: { navigationStart: Date.now() },
         mark: function () {}, measure: function () {}, getEntriesByName: function () { return []; },
@@ -123,7 +179,7 @@
     function addTimer(fn, ms, args, repeat) {
         var id = ++timerId;
         ms = +ms || 0;
-        timers.push({ id: id, fn: fn, at: performance.now() + ms, ms: ms, args: args, repeat: repeat });
+        timers.push({ id: id, fn: fn, at: realNow() + ms, ms: ms, args: args, repeat: repeat });
         return id;
     }
     global.setTimeout = function (fn, ms) { return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false); };
@@ -966,6 +1022,7 @@
             console.log('Image cache limit ' + ImageCache.limit + ' -> ' + CACHE_PIXELS + ' pixels (3DS memory)');
             ImageCache.limit = CACHE_PIXELS;
         }
+        countUpdates();
         logMemoryDetail('page loaded');
         console.log('Page loaded; starting the game loop.');
         RT.flush();
@@ -980,7 +1037,8 @@
             ' KB, app free ' + Math.round(m.appFree / 1024) + ' KB; addresses: heap up to ' + m.heapTop.toString(16) +
             ', big blocks from ' + m.pagesLowest.toString(16) + (sf.imagesDropped ? '; pictures dropped ' + sf.imagesDropped + ' (' +
             Math.round(sf.imagesDroppedBytes / 1024) + ' KB), decoded again ' + sf.imagesRedecoded + ' in ' + sf.imagesRedecodeMs + ' ms' : '') +
-            (sf.scaledCacheBuilds ? '; scaled copies ' + Math.round(sf.scaledCacheBytes / 1024) + ' KB, used ' + sf.scaledCacheHits + ' times, made ' + sf.scaledCacheBuilds : ''));
+            (sf.scaledCacheBuilds ? '; scaled copies ' + Math.round(sf.scaledCacheBytes / 1024) + ' KB, used ' + sf.scaledCacheHits + ' times, made ' + sf.scaledCacheBuilds : '') +
+            '; shapes made ' + m.shapesMade + ', prototype changes ' + m.protoChanges);
     }
     RT.logMemory = logMemory;
     // what the JS heap and the pictures are made of
@@ -1001,7 +1059,7 @@
     var frameNo = 0, lastShown = -1, shots = 0, comboHeld = false, lastScene = null;
     var sceneGcAt = -1;
     var lastMemoryLog = 0;
-    var perf = { start: RT.now(), frames: 0, loads: 0, timers: 0, game: 0, screen: 0 };
+    var perf = { start: RT.now(), frames: 0, loads: 0, timers: 0, game: 0, screen: 0, updates: 0 };
     RT.screenshotEvery = 0;            // boot.js may set this (frames between screenshots, for testing)
     RT.onFrame = null;
     global.__rtFrame = function (held) {
@@ -1021,7 +1079,7 @@
         var tTasks = RT.now() - t0;
         // timers
         var t1 = RT.now();
-        var now = performance.now();
+        var now = realNow();
         var due = timers.filter(function (tm) { return tm.at <= now; });
         for (var i = 0; i < due.length; i++) {
             var tm = due[i];
@@ -1037,10 +1095,12 @@
         var t2 = RT.now();
         var list = rafs;
         rafs = [];
-        var stamp = performance.now();
+        var stamp = clockForFrame();
         for (var j = 0; j < list.length; j++) {
             try { list[j].fn(stamp); } catch (e) { report('an animation frame', e); }
         }
+        if (list.length) catchUpAfterFrame(RT.now() - t2);
+        perf.updates += CU.updates;
         // show the game canvas when it changed
         var t3 = RT.now();
         var screenCanvas = global.Graphics && global.Graphics._canvas;
@@ -1069,8 +1129,11 @@
             var sc2 = global.SceneManager && SceneManager._scene;
             console.log('fps ' + (nf / secs).toFixed(1) + ' (' + (sc2 && sc2.constructor ? sc2.constructor.name : '?') + '); per frame: game ' +
                 (perf.game / nf).toFixed(0) + ' ms, screen ' + (perf.screen / nf).toFixed(0) + ' ms, loads ' + (perf.loads / nf).toFixed(0) +
-                ' ms; drawing: ' + RT.canvasPeriod(nf));
-            perf = { start: t4, frames: 0, loads: 0, timers: 0, game: 0, screen: 0 };
+                ' ms; drawing: ' + RT.canvasPeriod(nf) + (CU.counting ? '; updates per frame ' + (perf.updates / nf).toFixed(1) +
+                ' (' + CU.perUpdate.toFixed(0) + ' ms each, allowed ' + Math.round(CU.allowed / (1000 / 60)) + '), game time ' +
+                Math.round(100 * CU.gameMs / Math.max(CU.realMs, 1)) + '% of real time' : ''));
+            CU.realMs = CU.gameMs = 0;
+            perf = { start: t4, frames: 0, loads: 0, timers: 0, game: 0, screen: 0, updates: 0 };
         }
         // name the scene when it changes (progress in logs from the console)
         var sm = global.SceneManager, sc = sm && sm._scene;

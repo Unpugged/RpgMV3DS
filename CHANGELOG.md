@@ -5,6 +5,17 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- **Catch-up limit**: the page clock (`performance.now()`) lets a frame advance only as far as the game
+  can catch up within about 125 ms of work (from what its logic updates and drawing cost lately; at
+  least one update, at most 15), and skips the rest. MV (and TDDP_FluidTimestep) run one logic update
+  per 1/60 s that passed, so a slow 3DS used to draw rarely: now the game runs slower than real time
+  and is drawn more often, like RPG Maker's older engines. Timers keep real time. The fps log line
+  shows updates per frame and game time against real time. `RT.catchUp.target = 0` turns it off.
+  Fear & Hunger's Map074: 0.2 -> 2.2 fps (at about 4% of real-time speed); the intro map ~6 fps.
+- QuickJS (quickjs-local.patch): a property cache (shape ids, prototype epoch; see PATCHES.md) and an
+  inlined interrupt check. Map074: 434 -> 343 ms per logic update in Azahar.
+- `tools/run_azahar.ps1` refuses to start while an earlier RpgMV3DS run is still up: two runs wrote one
+  log, and a leftover run never saw its `-Until` line once the next run deleted the log.
 - **Stable checkpoint `stable-mv-v1`** (emulator only): Fear & Hunger loads a save, gets through the
   last intro events and **the player walks** on the first real map (Map074, in the fortress), at
   about 0.2 fps in Azahar. (The "first map" in the entries below is the intro's cutscene map, Map073.)
