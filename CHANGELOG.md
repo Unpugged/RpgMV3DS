@@ -5,6 +5,14 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- Faster drawing: 'lighter' compositing in one ARM instruction per pixel, a fast 'multiply' for opaque
+  pixels, gradients sampled from a premultiplied table in float. Fear & Hunger's light mask
+  (TerraxLighting) went from 5.8 s to 1.1 s a frame in Azahar; the title comes up at 74 s instead of 183 s.
+- Canvases get their pixel memory when first drawn on and give it back when cleared whole.
+- A garbage collection at each scene change frees the last scene's canvases (QuickJS doesn't see their
+  pixel memory, so it wouldn't collect them in time). Free memory at the title: 2.8 MB -> 14 MB.
+- Lazy data keeps its file open between values (Fear & Hunger's key config scan: 16.6 s -> 10.3 s).
+- The log names each scene as it starts, and frames over 1 s and file loads over 200 ms, with a split.
 - **Fear & Hunger reaches its title screen and main menu** (New Game / Continue) in Azahar, after the
   pre-title splash map. No sound yet.
 - GPU (linear) memory cut from 32 MB to 6 MB while drawing is on the CPU: 26 MB more for the game.

@@ -9,6 +9,7 @@
  *
  * Game code sees normal arrays and objects: enumerating, JSON.stringify, assignment all work. */
 
+#include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,15 @@ static JSValue parse_slice(JSContext* ctx, char* b, size_t s, size_t e)
 	return v;
 }
 
+/* The last data file read stays open: values of one file are usually read together. */
+static FILE* open_file;
+static int open_index = -1;
+
+/* Timing, logged every 50 values: reading the card versus parsing. */
+static int loaded_count;
+static u64 read_ms, parse_ms;
+static size_t loaded_bytes;
+
 /* The getter of a lazy value: data = [file, offset, length, key]. */
 static JSValue lazy_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* data)
 {
@@ -89,10 +99,17 @@ static JSValue lazy_get(JSContext* ctx, JSValueConst this_val, int argc, JSValue
 	JS_ToInt32(ctx, &off, data[1]);
 	JS_ToInt32(ctx, &len, data[2]);
 	if (fi < 0 || fi >= file_count) return JS_ThrowInternalError(ctx, "lazy data: bad file");
-	FILE* f = fopen(files[fi], "rb");
+	u64 t0 = osGetTime();
+	if (open_index != fi)
+	{
+		if (open_file) fclose(open_file);
+		open_file = fopen(files[fi], "rb");
+		open_index = open_file ? fi : -1;
+	}
+	FILE* f = open_file;
 	if (!f) return JS_ThrowInternalError(ctx, "lazy data: can't open %s", files[fi]);
 	char* buf = malloc((size_t)len + 1);
-	if (!buf) { fclose(f); return JS_ThrowOutOfMemory(ctx); }
+	if (!buf) return JS_ThrowOutOfMemory(ctx);
 	fseek(f, off, SEEK_SET);
 	size_t got = 0;
 	while (got < (size_t)len)
@@ -101,11 +118,16 @@ static JSValue lazy_get(JSContext* ctx, JSValueConst this_val, int argc, JSValue
 		if (n == 0) break;
 		got += n;
 	}
-	fclose(f);
 	if (got != (size_t)len) { free(buf); return JS_ThrowInternalError(ctx, "lazy data: short read in %s", files[fi]); }
 	buf[len] = 0;
+	u64 t1 = osGetTime();
 	JSValue v = JS_ParseJSON(ctx, buf, len, files[fi]);
 	free(buf);
+	u64 t2 = osGetTime();
+	read_ms += t1 - t0; parse_ms += t2 - t1; loaded_bytes += (size_t)len;
+	if (++loaded_count % 50 == 0)
+		log_printf("Lazy data: %d values loaded so far, %u KB; reading %llu ms, parsing %llu ms\n", loaded_count,
+			(unsigned)(loaded_bytes / 1024), (unsigned long long)read_ms, (unsigned long long)parse_ms);
 	if (JS_IsException(v)) return v;
 	/* from now on a plain property */
 	JSAtom key = JS_ValueToAtom(ctx, data[3]);

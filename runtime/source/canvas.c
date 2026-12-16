@@ -83,7 +83,7 @@ static void surface_finalizer(JSRuntime* rt, JSValue val)
 	Surface* s = JS_GetOpaque(val, surface_class);
 	if (!s) return;
 	surf_unlink(s);
-	surf_bytes -= (size_t)s->w * s->h * 4;
+	if (s->px) surf_bytes -= (size_t)s->w * s->h * 4;
 	free(s->px);
 	free(s);
 }
@@ -96,17 +96,38 @@ Surface* surface_get(JSValueConst v)
 	return s;
 }
 
+/* A canvas gets its pixel memory when something is first drawn on it, and gives it back when it is
+ * cleared whole: until then it is transparent. Games make many full-screen canvases (one per
+ * window) that stay empty or are cleared when their window closes. */
+static void surface_release(Surface* s)
+{
+	if (!s->px) return;
+	free(s->px);
+	s->px = NULL;
+	surf_bytes -= (size_t)s->w * s->h * 4;
+}
+
+static bool surface_ensure(Surface* s)
+{
+	if (s->px) return true;
+	if (!s->w || !s->h) return false;
+	s->px = alloc_retry((size_t)s->w * s->h * 4, true);
+	if (!s->px)
+	{
+		static int reported;
+		if (reported++ < 10) log_printf("Out of memory for a %dx%d canvas: not drawn\n", s->w, s->h);
+		return false;
+	}
+	surf_bytes += (size_t)s->w * s->h * 4;
+	return true;
+}
+
 static bool surface_alloc(Surface* s, int w, int h)
 {
 	if (w < 0) w = 0;
 	if (h < 0) h = 0;
 	if (w > 8192 || h > 8192) return false;
-	uint32_t* px = w && h ? alloc_retry((size_t)w * h * 4, true) : NULL;
-	if (w && h && !px) return false;
-	free(s->px);
-	surf_bytes -= (size_t)s->w * s->h * 4;
-	surf_bytes += (size_t)w * h * 4;
-	s->px = px;
+	surface_release(s);
 	s->w = w;
 	s->h = h;
 	s->version++;
@@ -119,7 +140,7 @@ static JSValue surface_new_value(JSContext* ctx, int w, int h, Surface** out)
 	if (!s) return JS_ThrowOutOfMemory(ctx);
 	if (!surface_alloc(s, w, h)) { free(s); return JS_ThrowRangeError(ctx, "can't make a %dx%d canvas (out of memory?)", w, h); }
 	JSValue obj = JS_NewObjectClass(ctx, surface_class);
-	if (JS_IsException(obj)) { surf_bytes -= (size_t)w * h * 4; free(s->px); free(s); return obj; }
+	if (JS_IsException(obj)) { free(s); return obj; }
 	JS_SetOpaque(obj, s);
 	surf_link(s);
 	if (out) *out = s;
@@ -783,6 +804,14 @@ static JSValue js_surface_context(JSContext* ctx, JSValueConst this_val, int arg
 
 static inline uint32_t div255(uint32_t x) { return (x + 1 + (x >> 8)) >> 8; }
 
+/* ARMv6 saturating add of four bytes: 'lighter' on premultiplied pixels, in one instruction. */
+static inline uint32_t uqadd8(uint32_t a, uint32_t b)
+{
+	uint32_t r;
+	__asm__("uqadd8 %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+	return r;
+}
+
 /* Composites premultiplied src over dst with the given operation. */
 static inline uint32_t blend(int op, uint32_t s, uint32_t d)
 {
@@ -800,6 +829,12 @@ static inline uint32_t blend(int op, uint32_t s, uint32_t d)
 		return s + (rb | ag);
 	}
 	case OP_COPY: return s;
+	case OP_LIGHTER: return uqadd8(s, d);
+	case OP_MULTIPLY:
+		if (sa == 255 && da == 255)   /* both opaque: plain channel product */
+			return div255((s & 0xFF) * (d & 0xFF)) | div255(((s >> 8) & 0xFF) * ((d >> 8) & 0xFF)) << 8 |
+				div255(((s >> 16) & 0xFF) * ((d >> 16) & 0xFF)) << 16 | 0xFF000000u;
+		break;
 	default: break;
 	}
 	uint32_t out = 0;
@@ -864,7 +899,10 @@ typedef struct
 	Pattern* pat;
 	uint32_t alpha;        /* 0..256, for gradients and patterns */
 	/* inverse transform: device -> user space */
-	double ia, ib, ic, id, ie, iff;
+	float ia, ib, ic, id, ie, iff;
+	/* gradients: premultiplied colours with alpha applied, and the geometry in float */
+	uint32_t plut[256];
+	float gx0, gy0, gdx, gdy, ginv_len2, gr0, ginv_span, gx1, gy1;
 } Sampler;
 
 static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext* ctx)
@@ -878,14 +916,22 @@ static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext
 	if (p->type == PAINT_COLOR) { sm->color = premul(p->color, (int)ga); return; }
 	double det = st->a * st->d - st->b * st->c;
 	if (fabs(det) < 1e-12) det = 1e-12;
-	sm->ia = st->d / det; sm->ib = -st->b / det; sm->ic = -st->c / det; sm->id = st->a / det;
-	sm->ie = (st->c * st->f - st->d * st->e) / det;
-	sm->iff = (st->b * st->e - st->a * st->f) / det;
+	sm->ia = (float)(st->d / det); sm->ib = (float)(-st->b / det); sm->ic = (float)(-st->c / det); sm->id = (float)(st->a / det);
+	sm->ie = (float)((st->c * st->f - st->d * st->e) / det);
+	sm->iff = (float)((st->b * st->e - st->a * st->f) / det);
 	if (p->type == PAINT_GRADIENT)
 	{
 		sm->g = JS_GetOpaque(p->obj, gradient_class);
 		if (sm->g && !sm->g->lut_ok) gradient_build_lut(sm->g);
-		if (!sm->g) { sm->type = PAINT_COLOR; sm->color = 0; }
+		if (!sm->g) { sm->type = PAINT_COLOR; sm->color = 0; return; }
+		const Gradient* g = sm->g;
+		for (int i = 0; i < 256; i++) sm->plut[i] = premul(g->lut[i], (int)ga);
+		double dx = g->x1 - g->x0, dy = g->y1 - g->y0, len2 = dx * dx + dy * dy;
+		sm->gx0 = (float)g->x0; sm->gy0 = (float)g->y0; sm->gdx = (float)dx; sm->gdy = (float)dy;
+		sm->ginv_len2 = len2 > 0 ? (float)(1.0 / len2) : 0;
+		sm->gx1 = (float)g->x1; sm->gy1 = (float)g->y1; sm->gr0 = (float)g->r0;
+		double span = g->r1 - g->r0;
+		sm->ginv_span = span != 0 ? (float)(1.0 / span) : 0;
 	}
 	else
 	{
@@ -898,29 +944,24 @@ static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext
 static inline uint32_t sample(const Sampler* sm, int x, int y)
 {
 	if (sm->type == PAINT_COLOR) return sm->color;
-	double px = x + 0.5, py = y + 0.5;
-	double ux = sm->ia * px + sm->ic * py + sm->ie, uy = sm->ib * px + sm->id * py + sm->iff;
+	float px = x + 0.5f, py = y + 0.5f;
+	float ux = sm->ia * px + sm->ic * py + sm->ie, uy = sm->ib * px + sm->id * py + sm->iff;
 	if (sm->type == PAINT_GRADIENT)
 	{
-		const Gradient* g = sm->g;
-		double t;
-		if (!g->radial)
-		{
-			double dx = g->x1 - g->x0, dy = g->y1 - g->y0, len2 = dx * dx + dy * dy;
-			t = len2 > 0 ? ((ux - g->x0) * dx + (uy - g->y0) * dy) / len2 : 0;
-		}
+		float t;
+		if (!sm->g->radial)
+			t = ((ux - sm->gx0) * sm->gdx + (uy - sm->gy0) * sm->gdy) * sm->ginv_len2;
 		else
 		{
 			/* concentric approximation: distance from the end circle's centre */
-			double dist = sqrt((ux - g->x1) * (ux - g->x1) + (uy - g->y1) * (uy - g->y1));
-			double span = g->r1 - g->r0;
-			t = span != 0 ? (dist - g->r0) / span : 1;
+			float dx = ux - sm->gx1, dy = uy - sm->gy1;
+			t = sm->ginv_span != 0 ? (sqrtf(dx * dx + dy * dy) - sm->gr0) * sm->ginv_span : 1;
 		}
-		int i = t <= 0 ? 0 : t >= 1 ? 255 : (int)(t * 255 + 0.5);
-		return premul(g->lut[i], (int)sm->alpha);
+		int i = t <= 0 ? 0 : t >= 1 ? 255 : (int)(t * 255 + 0.5f);
+		return sm->plut[i];
 	}
 	const Surface* s = JS_GetOpaque(sm->pat->surf_obj, surface_class);
-	if (!s || !s->w || !s->h) return 0;
+	if (!s || !s->px) return 0;
 	int sx = (int)floor(ux), sy = (int)floor(uy);
 	if (sm->pat->rx) { sx %= s->w; if (sx < 0) sx += s->w; } else if (sx < 0 || sx >= s->w) return 0;
 	if (sm->pat->ry) { sy %= s->h; if (sy < 0) sy += s->h; } else if (sy < 0 || sy >= s->h) return 0;
@@ -980,7 +1021,8 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 	native_op = "fillRect";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
-	if (!s || !s->px || w == 0 || h == 0) return;
+	if (!s || w == 0 || h == 0) return;
+	if (clear ? !s->px : !surface_ensure(s)) return;
 	if (w < 0) { x += w; w = -w; }
 	if (h < 0) { y += h; h = -h; }
 	if (!is_axis_aligned(st))
@@ -1018,6 +1060,7 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 	s->version++;
 	if (clear)
 	{
+		if (x0 == 0 && y0 == 0 && x1 == s->w && y1 == s->h) { surface_release(s); return; }
 		for (int yy = y0; yy < y1; yy++) memset(s->px + yy * s->w + x0, 0, (x1 - x0) * 4);
 		return;
 	}
@@ -1033,10 +1076,24 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 		}
 		return;
 	}
+	if (sm.type == PAINT_COLOR)
+	{
+		uint32_t c0 = sm.color;
+		for (int yy = y0; yy < y1; yy++)
+		{
+			uint32_t* row = s->px + yy * s->w;
+			if (op == OP_SOURCE_OVER) for (int xx = x0; xx < x1; xx++) row[xx] = blend(OP_SOURCE_OVER, c0, row[xx]);
+			else if (op == OP_LIGHTER) for (int xx = x0; xx < x1; xx++) row[xx] = uqadd8(c0, row[xx]);
+			else for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, c0, row[xx]);
+		}
+		return;
+	}
 	for (int yy = y0; yy < y1; yy++)
 	{
 		uint32_t* row = s->px + yy * s->w;
-		for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, sample(&sm, xx, yy), row[xx]);
+		if (op == OP_LIGHTER) for (int xx = x0; xx < x1; xx++) row[xx] = uqadd8(sample(&sm, xx, yy), row[xx]);
+		else if (op == OP_SOURCE_OVER) for (int xx = x0; xx < x1; xx++) row[xx] = blend(OP_SOURCE_OVER, sample(&sm, xx, yy), row[xx]);
+		else for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, sample(&sm, xx, yy), row[xx]);
 	}
 }
 
@@ -1054,7 +1111,7 @@ static void fill_polygons(Ctx* c, const Path* p, const Paint* paint)
 {
 	native_op = "fill (path)";
 	Surface* s = ctx_surface(c);
-	if (!s || !s->px || p->n < 2) return;
+	if (!s || p->n < 2 || !surface_ensure(s)) return;
 	State* st = &c->st;
 	int ne = 0;
 	Edge* edges = malloc(sizeof(Edge) * (p->n + p->nsub + 1));
@@ -1149,7 +1206,11 @@ static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, do
 	native_op = "drawImage";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
-	if (!s || !s->px || !src || !src->px || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
+	if (!s || !src || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
+	/* an empty canvas draws nothing, except with the operations where transparent source pixels erase */
+	if (!src->px && (st->op == OP_SOURCE_OVER || st->op == OP_LIGHTER || st->op == OP_DEST_OVER || st->op == OP_DEST_OUT ||
+		st->op == OP_SOURCE_ATOP || st->op == OP_XOR || st->op == OP_MULTIPLY || st->op == OP_SCREEN)) return;
+	if (!surface_ensure(s) || !surface_ensure(src)) return;
 	/* negative sizes flip the rectangle the other way */
 	if (sw < 0) { sx += sw; sw = -sw; }
 	if (sh < 0) { sy += sh; sh = -sh; }
@@ -1226,6 +1287,8 @@ static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, do
 					}
 					continue;
 				}
+				if (ga == 256 && op == OP_MULTIPLY) { for (int x = xa; x < xb; x++) drow[x] = blend(OP_MULTIPLY, srow[x - iox], drow[x]); continue; }
+				if (ga == 256 && op == OP_LIGHTER) { for (int x = xa; x < xb; x++) drow[x] = uqadd8(srow[x - iox], drow[x]); continue; }
 				for (int x = xa; x < xb; x++) drow[x] = blend(op, scale_px(srow[x - iox], ga), drow[x]);
 			}
 			return;
@@ -1306,7 +1369,7 @@ static void draw_text(Ctx* c, const char* str, size_t len, double x, double y, d
 	native_op = "text";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
-	if (!s || !s->px || st->font.font < 0 || !len) return;
+	if (!s || st->font.font < 0 || !len || !surface_ensure(s)) return;
 	Font* f = &fonts[st->font.font];
 	const FontSpec* fs = &st->font;
 	double width = text_width(fs, str, len);
@@ -1498,7 +1561,7 @@ static JSValue js_ctx_draw_image(JSContext* ctx, JSValueConst this_val, int argc
 {
 	CTX_OR_THROW;
 	Surface* src = source_surface(ctx, argv[0]);
-	if (!src || !src->px) return JS_UNDEFINED;   /* an image that hasn't loaded draws nothing */
+	if (!src) return JS_UNDEFINED;   /* an image that hasn't loaded draws nothing */
 	double sx = 0, sy = 0, sw = src->w, sh = src->h, dx, dy, dw = src->w, dh = src->h;
 	if (argc >= 9)
 	{
@@ -1783,7 +1846,7 @@ static JSValue js_ctx_get_pixels(JSContext* ctx, JSValueConst this_val, int argc
 	for (int yy = 0; yy < h; yy++)
 	{
 		int sy = y + yy;
-		if (!s || sy < 0 || sy >= s->h) continue;
+		if (!s || !s->px || sy < 0 || sy >= s->h) continue;
 		for (int xx = 0; xx < w; xx++)
 		{
 			int sx = x + xx;
@@ -1815,7 +1878,7 @@ static JSValue js_ctx_put_pixels(JSContext* ctx, JSValueConst this_val, int argc
 	to_int(ctx, &w, argv[1]); to_int(ctx, &h, argv[2]); to_int(ctx, &x, argv[3]); to_int(ctx, &y, argv[4]);
 	int rx = 0, ry = 0, rw = w, rh = h;
 	if (argc >= 9) { to_int(ctx, &rx, argv[5]); to_int(ctx, &ry, argv[6]); to_int(ctx, &rw, argv[7]); to_int(ctx, &rh, argv[8]); }
-	if (!s || !s->px || size < (size_t)w * h * 4) return JS_UNDEFINED;
+	if (!s || size < (size_t)w * h * 4 || !surface_ensure(s)) return JS_UNDEFINED;
 	s->version++;
 	for (int yy = ry; yy < ry + rh && yy < h; yy++)
 	{
@@ -1993,7 +2056,7 @@ static const JSCFunctionListEntry context_proto_funcs[] = {
 static JSValue js_present(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	Surface* s = source_surface(ctx, argv[0]);
-	if (!s || !s->px || !s->w || !s->h) return JS_UNDEFINED;
+	if (!s || !surface_ensure(s)) return JS_UNDEFINED;
 	u16 fbw, fbh;
 	u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fbw, &fbh);   /* fbw = 240 (rows), fbh = 400 (columns) */
 	const int W = 400, H = 240;
@@ -2084,7 +2147,7 @@ static JSValue js_screenshot(JSContext* ctx, JSValueConst this_val, int argc, JS
 	static uint8_t block[65535];
 	Surface* s = source_surface(ctx, argv[0]);
 	const char* path = JS_ToCString(ctx, argv[1]);
-	if (!s || !s->px || !path) { if (path) JS_FreeCString(ctx, path); return JS_FALSE; }
+	if (!s || !surface_ensure(s) || !path) { if (path) JS_FreeCString(ctx, path); return JS_FALSE; }
 	FILE* f = fopen(path, "wb");
 	JS_FreeCString(ctx, path);
 	if (!f) return JS_FALSE;
@@ -2140,16 +2203,19 @@ static JSValue js_surface_stats(JSContext* ctx, JSValueConst this_val, int argc,
 {
 	JSValue o = JS_NewObject(ctx);
 	JS_SetPropertyStr(ctx, o, "count", JS_NewInt64(ctx, (int64_t)surf_count));
+	int with_pixels = 0;
+	for (Surface* it = surf_list; it; it = it->next) if (it->px) with_pixels++;
+	JS_SetPropertyStr(ctx, o, "drawn", JS_NewInt64(ctx, with_pixels));
 	JS_SetPropertyStr(ctx, o, "bytes", JS_NewInt64(ctx, (int64_t)surf_bytes));
 	/* sizes of the big ones, as "WxH" strings */
 	if (argc > 0)
 	{
-		int32_t min_bytes = 0;
-		JS_ToInt32(ctx, &min_bytes, argv[0]);
+		int min_bytes = 0;
+		to_int(ctx, &min_bytes, argv[0]);
 		JSValue big = JS_NewArray(ctx);
 		uint32_t n = 0;
 		for (Surface* it = surf_list; it; it = it->next)
-			if ((int64_t)it->w * it->h * 4 >= min_bytes)
+			if (it->px && (int64_t)it->w * it->h * 4 >= min_bytes)
 			{
 				char buf[32];
 				snprintf(buf, sizeof(buf), "%dx%d", it->w, it->h);

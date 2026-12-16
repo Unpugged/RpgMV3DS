@@ -117,7 +117,7 @@
 
     // ---- task queue, timers, animation frames ------------------------------------------------
     var tasks = [];              // run at the start of the next frame (file loads, image decodes)
-    function queueTask(fn) { tasks.push(fn); }
+    function queueTask(fn, what) { if (what) fn.what = what; tasks.push(fn); }
 
     var timers = [], timerId = 0;
     function addTimer(fn, ms, args, repeat) {
@@ -386,7 +386,7 @@
             this.complete = false;
             this._surface = null;
             if (!this._src) return;
-            queueTask(function () { if (gen === img._gen) loadImage(img); });
+            queueTask(function () { if (gen === img._gen) loadImage(img); }, 'image ' + this._src);
         },
         configurable: true
     });
@@ -638,7 +638,7 @@
     XMLHttpRequest.prototype.abort = function () { this._aborted = true; };
     XMLHttpRequest.prototype.send = function () {
         var xhr = this;
-        if (this._async) queueTask(function () { if (!xhr._aborted) finishRequest(xhr); });
+        if (this._async) queueTask(function () { if (!xhr._aborted) finishRequest(xhr); }, 'file ' + this._url);
         else finishRequest(xhr);
     };
     // Big database files load lazily (lazyjson.c): the request hands back a marker that our JSON.parse
@@ -956,7 +956,7 @@
     function logMemory() {
         var m = RT.memory(), sf = RT.surfaceStats();
         console.log('memory: JS ' + Math.round(m.jsMalloc / 1024) + ' KB (' + m.jsObjects + ' objects), pictures ' +
-            Math.round(sf.bytes / 1024) + ' KB in ' + sf.count + ', heap used ' + Math.round(m.heapUsed / 1024) +
+            Math.round(sf.bytes / 1024) + ' KB in ' + sf.drawn + ' of ' + sf.count + ' canvases, heap used ' + Math.round(m.heapUsed / 1024) +
             ' KB (' + Math.round(m.heapFree / 1024) + ' KB of it free gaps), GPU memory free ' + RT.linearFree() +
             ' KB, app free ' + Math.round(m.appFree / 1024) + ' KB');
     }
@@ -976,20 +976,25 @@
     var lowMemoryReported = false;
 
     // ---- the frame -----------------------------------------------------------------------------------
-    var frameNo = 0, lastShown = -1, shots = 0, comboHeld = false;
+    var frameNo = 0, lastShown = -1, shots = 0, comboHeld = false, lastScene = null;
     RT.screenshotEvery = 0;            // boot.js may set this (frames between screenshots, for testing)
     RT.onFrame = null;
     global.__rtFrame = function (held) {
         frameNo++;
         updateInput(held);
         // queued loads (file reads, image decodes)
-        var t0 = RT.now();
+        var t0 = RT.now(), ntasks = 0;
         while (tasks.length) {
-            var task = tasks.shift();
+            var task = tasks.shift(), ts = RT.now();
             try { task(); } catch (e) { report('a queued task', e); }
+            ntasks++;
+            var took = RT.now() - ts;
+            if (took > 200) console.log('slow load: ' + (task.what || '?') + ' took ' + Math.round(took) + ' ms');
             if (RT.now() - t0 > 50 && tasks.length) break;   // the rest next frame
         }
+        var tTasks = RT.now() - t0;
         // timers
+        var t1 = RT.now();
         var now = performance.now();
         var due = timers.filter(function (tm) { return tm.at <= now; });
         for (var i = 0; i < due.length; i++) {
@@ -1003,6 +1008,7 @@
             } catch (e) { report('a timer', e); }
         }
         // animation frames
+        var t2 = RT.now();
         var list = rafs;
         rafs = [];
         var stamp = performance.now();
@@ -1010,6 +1016,7 @@
             try { list[j].fn(stamp); } catch (e) { report('an animation frame', e); }
         }
         // show the game canvas when it changed
+        var t3 = RT.now();
         var screenCanvas = global.Graphics && global.Graphics._canvas;
         if (screenCanvas && screenCanvas._surface) {
             var v = screenCanvas._surface.version;
@@ -1020,6 +1027,24 @@
             if ((wanted || (RT.screenshotEvery && frameNo % RT.screenshotEvery === 0)) && shots < 20) {
                 var path = 'sdmc:/rpgcia/rpgmv3ds/shot' + (++shots) + '.png';
                 if (RT.screenshot(screenCanvas, path)) console.log('screenshot ' + path + ' (frame ' + frameNo + ')');
+            }
+        }
+        var t4 = RT.now();
+        if (t4 - t0 > 1000)
+            console.log('slow frame ' + frameNo + ': ' + Math.round(t4 - t0) + ' ms (loads ' + Math.round(tTasks) + ' ms for ' + ntasks +
+                ', timers ' + Math.round(t2 - t1) + ', game update+draw ' + Math.round(t3 - t2) + ', screen ' + Math.round(t4 - t3) + ')');
+        // name the scene when it changes (progress in logs from the console)
+        var sm = global.SceneManager, sc = sm && sm._scene;
+        if (sc !== lastScene) {
+            lastScene = sc;
+            if (sc) {
+                console.log('scene: ' + (sc.constructor && sc.constructor.name || '?') + ' (frame ' + frameNo + ')');
+                var before = RT.surfaceStats(), tg = RT.now();
+                RT.gc();   // the last scene's windows and pictures (their pixels are invisible to QuickJS's GC trigger)
+                var after = RT.surfaceStats();
+                console.log('  scene change GC: canvases ' + Math.round(before.bytes / 1024) + ' -> ' + Math.round(after.bytes / 1024) +
+                    ' KB, ' + Math.round(RT.now() - tg) + ' ms');
+                logMemoryDetail('scene start');
             }
         }
         if (RT.onFrame) RT.onFrame(frameNo);
