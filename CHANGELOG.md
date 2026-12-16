@@ -5,6 +5,40 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- Faster regexps (quickjs-local.patch): match/replace/split take a plain RegExp's flags from the
+  compiled regexp instead of running the flags getter, and call the built-in exec directly.
+  `str.match(re)` 36.5 -> 18.9 us in Azahar; Fear & Hunger's switch reads (Olivia_MetaControls) 136 -> 101 us.
+- Pattern fills that are only moved (pixi's tiling sprites) copy rows instead of sampling each pixel
+  (checked identical on 127 million pixels): Fear & Hunger's first map, fillRect 120 -> 10 ms a frame.
+- Scaled drawImage without rotation works out source rows and columns once, and keeps the scaled
+  pixels of a draw that repeats unchanged (fog, parallax): first map 1.3 -> 2.4 fps in Azahar.
+- Slow drawImage/fillRect calls (over 30 ms) are logged, 60 per scene; autoplay can `eval` a script.
+- **Fear & Hunger starts a new game** in Azahar: character choice, name entry, the intro (its movie is
+  skipped), the game-mode choice, and the first map outside the fortress.
+- Movies: `<video>` loads and ends at once ("movie ...: skipped" in the log) instead of never loading,
+  so MV's Play Movie command no longer waits forever on a black screen.
+- Big blocks get their own pages (`pagealloc.c`, copied from VxAce3DS; malloc/free/realloc/calloc are
+  wrapped by the linker). The first map no longer runs out of memory with 27 MB free in gaps.
+- Pictures (`<img>`) drop their pixels when memory runs short and are decoded again when drawn, as
+  browsers do: ones not drawn for 60 frames go first. Each keeps its file path or its bytes for this.
+  Any failed allocation (canvas, picture, file, or QuickJS's own) drops pictures and tries again.
+- Garbage collection after every 24 MB of new canvases, and when memory is short, as well as at scene
+  changes (now 3 frames in, once the old scene is no longer drawn). QuickJS's own GC threshold is kept
+  to what memory allows.
+- Queued fills: rectangle fills are queued per canvas, and a full-canvas opaque fill drops the ones
+  queued before it. Fear & Hunger's per-update light and tone fills: 46 of every 50 are never drawn.
+- Faster drawing: source-over/copy/lighter/multiply inlined, fast opaque paths for difference, darken
+  and lighten, 1:1 drawImage rows without per-pixel sampling, and a new present (scaling the game
+  canvas to the screen): 89 ms -> 10 ms.
+- QuickJS reads 16- and 32-bit values with byte loads on ARM (`cutils.h` in quickjs-local.patch):
+  the compiler otherwise used unaligned word loads, which Azahar mishandles across pages.
+- Testing tools: autoplay from `sdmc:/rpgcia/rpgmv3ds/autoplay.txt` (buttons per scene, screenshots,
+  canvas traces, JS profiles); `RT.profile()` (a sampling JS profiler, by function and by call path);
+  benchmarks switched on by files on the card (`bench-canvas`, `bench-js`, `bench-calls`);
+  `tools/pc_sample.py` samples the CPU through Azahar's GDB stub.
+- The memory log comes every 15 s and shows where the heap and the big blocks are.
+- `run_azahar.ps1` leaves other Azahar windows and Azahar's settings alone (other agents use them),
+  takes `-Until` as a pattern and `-Gdb <port>`.
 - build.sh no longer marks a clean build "-dirty" because of a CRLF script (msys git doesn't read
   Windows' line-ending setting).
 - Radial gradients without rotation draw row by row: only the span inside the circle is computed, by

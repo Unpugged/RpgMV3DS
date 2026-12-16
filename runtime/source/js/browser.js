@@ -457,14 +457,33 @@
     }
     var HTMLMediaElement = subElement('HTMLMediaElement', 'media', mediaInit);
     HTMLMediaElement.prototype.canPlayType = function (type) { return /ogg|vorbis/.test(type) ? 'maybe' : ''; };
+    // Until audio and movies play: a media file "loads" on the next frame and, once played, ends on the
+    // frame after, so a game waiting for a movie (MV's Play Movie) goes on instead of waiting for ever.
     HTMLMediaElement.prototype.play = function () {
-        note('media play() (no audio/video yet)');
         var el = this;
-        queueTask(function () { el.ended = true; el.dispatchEvent(new Event('ended')); });
+        if (el instanceof HTMLVideoElement) console.log('movie ' + el.src + ': skipped (movies don\'t play yet)');
+        else note('media play() (no audio yet)');
+        el.paused = false;
+        el.ended = false;
+        queueTask(function () {
+            if (el.paused) return;
+            el.paused = true; el.ended = true; el.currentTime = el.duration = 0;
+            el.dispatchEvent(new Event('ended'));
+        }, 'media end');
         return Promise.resolve();
     };
     HTMLMediaElement.prototype.pause = function () { this.paused = true; };
-    HTMLMediaElement.prototype.load = function () {};
+    HTMLMediaElement.prototype.load = function () {
+        var el = this, src = el.src;
+        if (!src) return;
+        queueTask(function () {
+            if (el.src !== src) return;
+            el.readyState = 4;
+            el.duration = 0;
+            ['loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough'].forEach(function (t) { el.dispatchEvent(new Event(t)); });
+            if (el.autoplay) el.play();
+        }, 'media load');
+    };
     var HTMLVideoElement = subElement('HTMLVideoElement', 'video', mediaInit);
     HTMLVideoElement.prototype = Object.create(HTMLMediaElement.prototype);
     HTMLVideoElement.prototype.constructor = HTMLVideoElement;
@@ -957,8 +976,11 @@
         var m = RT.memory(), sf = RT.surfaceStats();
         console.log('memory: JS ' + Math.round(m.jsMalloc / 1024) + ' KB (' + m.jsObjects + ' objects), pictures ' +
             Math.round(sf.bytes / 1024) + ' KB in ' + sf.drawn + ' of ' + sf.count + ' canvases, heap used ' + Math.round(m.heapUsed / 1024) +
-            ' KB (' + Math.round(m.heapFree / 1024) + ' KB of it free gaps), GPU memory free ' + RT.linearFree() +
-            ' KB, app free ' + Math.round(m.appFree / 1024) + ' KB');
+            ' KB (' + Math.round(m.heapFree / 1024) + ' KB of it free gaps), big blocks ' + Math.round(m.pagesMapped / 1024) +
+            ' KB, app free ' + Math.round(m.appFree / 1024) + ' KB; addresses: heap up to ' + m.heapTop.toString(16) +
+            ', big blocks from ' + m.pagesLowest.toString(16) + (sf.imagesDropped ? '; pictures dropped ' + sf.imagesDropped + ' (' +
+            Math.round(sf.imagesDroppedBytes / 1024) + ' KB), decoded again ' + sf.imagesRedecoded + ' in ' + sf.imagesRedecodeMs + ' ms' : '') +
+            (sf.scaledCacheBuilds ? '; scaled copies ' + Math.round(sf.scaledCacheBytes / 1024) + ' KB, used ' + sf.scaledCacheHits + ' times, made ' + sf.scaledCacheBuilds : ''));
     }
     RT.logMemory = logMemory;
     // what the JS heap and the pictures are made of
@@ -977,10 +999,14 @@
 
     // ---- the frame -----------------------------------------------------------------------------------
     var frameNo = 0, lastShown = -1, shots = 0, comboHeld = false, lastScene = null;
+    var sceneGcAt = -1;
+    var lastMemoryLog = 0;
+    var perf = { start: RT.now(), frames: 0, loads: 0, timers: 0, game: 0, screen: 0 };
     RT.screenshotEvery = 0;            // boot.js may set this (frames between screenshots, for testing)
     RT.onFrame = null;
     global.__rtFrame = function (held) {
         frameNo++;
+        if (RT.autoInput) held |= RT.autoInput(frameNo);
         updateInput(held);
         // queued loads (file reads, image decodes)
         var t0 = RT.now(), ntasks = 0;
@@ -1024,7 +1050,8 @@
             var combo = (held & 0x304) === 0x304;   // L + R + SELECT
             var wanted = combo && !comboHeld;
             comboHeld = combo;
-            if ((wanted || (RT.screenshotEvery && frameNo % RT.screenshotEvery === 0)) && shots < 20) {
+            if (RT.shotWanted) { wanted = true; RT.shotWanted = false; }
+            if ((wanted || (RT.screenshotEvery && frameNo % RT.screenshotEvery === 0)) && shots < 40) {
                 var path = 'sdmc:/rpgcia/rpgmv3ds/shot' + (++shots) + '.png';
                 if (RT.screenshot(screenCanvas, path)) console.log('screenshot ' + path + ' (frame ' + frameNo + ')');
             }
@@ -1034,23 +1061,40 @@
             console.log('slow frame ' + frameNo + ': ' + Math.round(t4 - t0) + ' ms (loads ' + Math.round(tTasks) + ' ms for ' + ntasks +
                 ', timers ' + Math.round(t2 - t1) + ', game update+draw ' + Math.round(t3 - t2) + ', screen ' + Math.round(t4 - t3) + ')' +
                 '; drawing: ' + RT.canvasTimes());
-        else RT.canvasTimes();
+        else RT.canvasFrameReset();
+        // frame rate every 10 s, with the average frame split
+        perf.frames++; perf.loads += tTasks; perf.timers += t2 - t1; perf.game += t3 - t2; perf.screen += t4 - t3;
+        if (t4 - perf.start >= 10000) {
+            var nf = perf.frames, secs = (t4 - perf.start) / 1000;
+            var sc2 = global.SceneManager && SceneManager._scene;
+            console.log('fps ' + (nf / secs).toFixed(1) + ' (' + (sc2 && sc2.constructor ? sc2.constructor.name : '?') + '); per frame: game ' +
+                (perf.game / nf).toFixed(0) + ' ms, screen ' + (perf.screen / nf).toFixed(0) + ' ms, loads ' + (perf.loads / nf).toFixed(0) +
+                ' ms; drawing: ' + RT.canvasPeriod(nf));
+            perf = { start: t4, frames: 0, loads: 0, timers: 0, game: 0, screen: 0 };
+        }
         // name the scene when it changes (progress in logs from the console)
         var sm = global.SceneManager, sc = sm && sm._scene;
         if (sc !== lastScene) {
             lastScene = sc;
             if (sc) {
                 console.log('scene: ' + (sc.constructor && sc.constructor.name || '?') + ' (frame ' + frameNo + ')');
-                var before = RT.surfaceStats(), tg = RT.now();
-                RT.gc();   // the last scene's windows and pictures (their pixels are invisible to QuickJS's GC trigger)
-                var after = RT.surfaceStats();
-                console.log('  scene change GC: canvases ' + Math.round(before.bytes / 1024) + ' -> ' + Math.round(after.bytes / 1024) +
-                    ' KB, ' + Math.round(RT.now() - tg) + ' ms');
-                logMemoryDetail('scene start');
+                // Collect the last scene's windows and pictures (QuickJS doesn't count their pixels, so it
+                // wouldn't soon). A few frames later: until the new scene is drawn, pixi's renderer still
+                // holds the old one.
+                sceneGcAt = frameNo + 3;
+                if (RT.canvasSlowReset) RT.canvasSlowReset();
             }
         }
+        if (frameNo === sceneGcAt) {
+            var before = RT.surfaceStats(), tg = RT.now();
+            RT.gc();
+            var after = RT.surfaceStats();
+            console.log('  scene change GC: canvases ' + Math.round(before.bytes / 1024) + ' -> ' + Math.round(after.bytes / 1024) +
+                ' KB, ' + Math.round(RT.now() - tg) + ' ms');
+            logMemoryDetail('scene start');
+        }
         if (RT.onFrame) RT.onFrame(frameNo);
-        if (frameNo % 180 === 0) logMemory();
+        if (RT.now() - lastMemoryLog >= 15000) { lastMemoryLog = RT.now(); logMemory(); }
         if (!lowMemoryReported && frameNo % 30 === 0 && RT.memory().appFree < 4 * 1024 * 1024) {
             lowMemoryReported = true;
             logMemoryDetail('memory low');

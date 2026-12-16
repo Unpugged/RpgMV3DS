@@ -15,6 +15,8 @@
 #include "boot_js.h"
 #include "browser_js.h"
 #include "canvas.h"
+#include "pagealloc.h"
+extern u32 __ctru_heap_size;
 
 void lazyjson_init(JSContext* ctx, JSValueConst rt_obj);
 
@@ -22,23 +24,183 @@ extern char game_root[256], save_dir[256];   /* main.c */
 
 static JSRuntime* rt;
 static JSContext* ctx;
+void js_collect_garbage(void);
 
 /* Watchdog: when one frame runs long, say where. */
 volatile const char* native_op = "";       /* canvas.c sets this around slow native work */
 static volatile u64 frame_start;          /* ms, 0 outside a frame */
 static u64 last_stack_report;
+static u32 watchdog_ms = 5000;            /* 30 s while the page starts up (it takes ~10 s) */
 
 /* QuickJS calls this every so often while running JS: after 5 s in one frame, log the JS stack
  * (every 5 s), without stopping anything. */
+/* ---- Keeping the next garbage collection within free memory ----------------------------------
+ * QuickJS collects when its heap reaches 1.5 times its size after the last collection, which can be
+ * more memory than the 3DS has left. After each of its collections (seen as a new threshold, which it
+ * sets to exactly 1.5 x the size) the threshold is brought down to the size plus half of what is free. */
+static size_t gc_threshold_set;
+static void fit_gc_threshold(void)
+{
+	size_t thr = JS_GetGCThreshold(rt);
+	if (thr == gc_threshold_set) return;
+	size_t size = thr / 3 * 2;   /* the heap at that collection */
+	struct mallinfo mi = mallinfo();
+	size_t avail = osGetMemRegionFree(MEMREGION_APPLICATION) + mi.fordblks / 2;
+	size_t room = avail / 2;
+	if (room < 2u * 1024 * 1024) room = 2u * 1024 * 1024;   /* don't collect on every allocation */
+	if (room > size / 2) room = size / 2;
+	gc_threshold_set = size + room;
+	JS_SetGCThreshold(rt, gc_threshold_set);
+	static int reported;
+	if (reported++ < 20)
+		log_printf("GC threshold %u KB (heap %u KB at the last collection, %u KB free)\n",
+			(unsigned)(gc_threshold_set / 1024), (unsigned)(size / 1024), (unsigned)(avail / 1024));
+}
+
+/* ---- Sampling profiler (RT.profile(true) / RT.profile(false)) --------------------------------
+ * A thread raises a flag every 2 ms; the next interrupt check in JS records the JS stack's top
+ * frame ("self") and its top three frames ("path"). Native drawing is timed separately
+ * (RT.canvasTimes), so a sample taken in JS right after one lands on the JS that called it. */
+#define PROF_SLOTS 1024
+typedef struct { char key[200]; u32 count; } ProfSlot;
+static ProfSlot* prof_self;
+static ProfSlot* prof_path;
+static u32 prof_samples;
+static volatile bool prof_flag, prof_run;
+static Thread prof_thread;
+
+static void prof_tick_main(void* arg)
+{
+	while (prof_run) { svcSleepThread(2000000LL); prof_flag = true; }
+}
+
+static void prof_add(ProfSlot* t, const char* key, size_t len)
+{
+	if (len >= sizeof(t[0].key)) len = sizeof(t[0].key) - 1;
+	u32 h = 2166136261u;
+	for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)key[i]) * 16777619u;
+	for (u32 n = 0; n < PROF_SLOTS; n++)
+	{
+		ProfSlot* sl = &t[(h + n) % PROF_SLOTS];
+		if (!sl->count) { memcpy(sl->key, key, len); sl->key[len] = 0; sl->count = 1; return; }
+		if (strlen(sl->key) == len && !memcmp(sl->key, key, len)) { sl->count++; return; }
+	}
+}
+
+/* "    at fn (sdmc:/.../www/js/plugins/X.js:12:5)" -> "fn (plugins/X.js:12)", appended to out */
+static size_t prof_frame(const char* line, size_t n, char* out, size_t cap)
+{
+	while (n && (*line == ' ')) { line++; n--; }
+	if (n >= 3 && !memcmp(line, "at ", 3)) { line += 3; n -= 3; }
+	char tmp[256];
+	size_t k = 0;
+	for (size_t i = 0; i < n && k < sizeof(tmp) - 1; i++)
+	{
+		/* drop the folder up to www/js/ */
+		if (line[i] == '(')
+		{
+			tmp[k++] = '(';
+			const char* q = memchr(line + i, ')', n - i);
+			size_t e = q ? (size_t)(q - line) : n;
+			const char* f = line + i + 1;
+			size_t fl = e - i - 1;
+			for (size_t j = 0; j + 4 <= fl; j++) if (!memcmp(f + j, "/js/", 4)) { f += j + 4; fl -= j + 4; break; }
+			/* drop the column */
+			const char* c2 = NULL;
+			for (size_t j = fl; j > 0; j--) if (f[j - 1] == ':') { c2 = f + j - 1; break; }
+			if (c2) { const char* c1 = NULL; for (const char* x = f; x < c2; x++) if (*x == ':') c1 = x; if (c1) fl = (size_t)(c2 - f); }
+			for (size_t j = 0; j < fl && k < sizeof(tmp) - 2; j++) tmp[k++] = f[j];
+			tmp[k++] = ')';
+			break;
+		}
+		tmp[k++] = line[i];
+	}
+	if (k > cap) k = cap;
+	memcpy(out, tmp, k);
+	return k;
+}
+
+static void prof_sample(void)
+{
+	JSValue err = JS_NewError(ctx);
+	JSValue stack = JS_GetPropertyStr(ctx, err, "stack");
+	const char* st = JS_ToCString(ctx, stack);
+	if (st)
+	{
+		char path[600];
+		size_t pl = 0;
+		const char* p = st;
+		for (int f = 0; f < 3 && *p; f++)
+		{
+			const char* e = strchr(p, '\n');
+			size_t n = e ? (size_t)(e - p) : strlen(p);
+			char one[256];
+			size_t ol = prof_frame(p, n, one, sizeof(one));
+			if (f == 0) prof_add(prof_self, one, ol);
+			if (pl + ol + 4 < sizeof(path)) { if (pl) { memcpy(path + pl, " <- ", 4); pl += 4; } memcpy(path + pl, one, ol); pl += ol; }
+			if (!e) break;
+			p = e + 1;
+		}
+		prof_add(prof_path, path, pl);
+		prof_samples++;
+		JS_FreeCString(ctx, st);
+	}
+	JS_FreeValue(ctx, stack);
+	JS_FreeValue(ctx, err);
+}
+
+static int cmp_slot(const void* a, const void* b)
+{
+	const ProfSlot* x = a; const ProfSlot* y = b;
+	return x->count < y->count ? 1 : x->count > y->count ? -1 : 0;
+}
+
+static void prof_report(ProfSlot* t, const char* title, int top)
+{
+	qsort(t, PROF_SLOTS, sizeof(ProfSlot), cmp_slot);
+	log_printf("Profile, %s (%u samples, 2 ms each):\n", title, (unsigned)prof_samples);
+	for (int i = 0; i < top && t[i].count; i++)
+		log_printf("  %5.1f%%  %s\n", 100.0 * t[i].count / (prof_samples ? prof_samples : 1), t[i].key);
+}
+
+static JSValue js_rt_profile(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	bool on = argc > 0 && JS_ToBool(c, argv[0]);
+	if (on && !prof_run)
+	{
+		if (!prof_self) prof_self = calloc(PROF_SLOTS, sizeof(ProfSlot));
+		if (!prof_path) prof_path = calloc(PROF_SLOTS, sizeof(ProfSlot));
+		if (!prof_self || !prof_path) return JS_ThrowOutOfMemory(c);
+		memset(prof_self, 0, PROF_SLOTS * sizeof(ProfSlot));
+		memset(prof_path, 0, PROF_SLOTS * sizeof(ProfSlot));
+		prof_samples = 0;
+		prof_run = true;
+		prof_thread = threadCreate(prof_tick_main, NULL, 8 * 1024, 0x18, -2, false);
+		log_printf("Profiling started\n");
+	}
+	else if (!on && prof_run)
+	{
+		prof_run = false;
+		if (prof_thread) { threadJoin(prof_thread, U64_MAX); threadFree(prof_thread); prof_thread = NULL; }
+		prof_report(prof_self, "time by function", 40);
+		prof_report(prof_path, "time by call path", 30);
+		free(prof_self); free(prof_path);
+		prof_self = prof_path = NULL;
+		log_flush();
+	}
+	return JS_UNDEFINED;
+}
+
 static int interrupt_handler(JSContext* c, void* opaque)
 {
+	if (prof_flag) { prof_flag = false; if (prof_run) prof_sample(); }
 	u64 now = osGetTime();
-	if (!frame_start || now - frame_start < 5000 || now - last_stack_report < 5000) return 0;
+	if (!frame_start || now - frame_start < watchdog_ms || now - last_stack_report < 5000) return 0;
 	last_stack_report = now;
 	JSValue err = JS_NewError(ctx);
 	JSValue stack = JS_GetPropertyStr(ctx, err, "stack");
 	const char* st = JS_ToCString(ctx, stack);
-	log_printf("Watchdog: this frame has run %llu ms; JS is at:\n%s\n", (unsigned long long)(now - frame_start), st ? st : "?");
+	log_printf("Watchdog: %s has run %llu ms; JS is at:\n%s\n", watchdog_ms > 5000 ? "start-up" : "this frame", (unsigned long long)(now - frame_start), st ? st : "?");
 	if (st) JS_FreeCString(ctx, st);
 	JS_FreeValue(ctx, stack);
 	JS_FreeValue(ctx, err);
@@ -182,7 +344,8 @@ static JSValue js_rt_read_binary(JSContext* c, JSValueConst this_val, int argc, 
 	long size = ftell(f);
 	fseek(f, 0, SEEK_SET);
 	uint8_t* buf = size > 0 ? malloc(size) : NULL;
-	if (size > 0 && !buf) { JS_RunGC(rt); buf = malloc(size); }
+	int stage = 0;
+	while (size > 0 && !buf && canvas_make_room(&stage, (size_t)size, true)) buf = malloc(size);
 	if (size > 0 && !buf) log_printf("Out of memory reading a %ld byte file\n", size);
 	size_t got = 0;
 	while (buf && got < (size_t)size)
@@ -277,6 +440,9 @@ static JSValue js_rt_memory(JSContext* c, JSValueConst this_val, int argc, JSVal
 	JS_SetPropertyStr(c, res, "heapUsed", JS_NewInt64(c, (int64_t)heap_used()));
 	struct mallinfo mi = mallinfo();
 	JS_SetPropertyStr(c, res, "heapFree", JS_NewInt64(c, (int64_t)mi.fordblks));   /* gaps inside the heap */
+	JS_SetPropertyStr(c, res, "heapTop", JS_NewInt64(c, (int64_t)(OS_HEAP_AREA_BEGIN + __ctru_heap_size)));
+	JS_SetPropertyStr(c, res, "pagesLowest", JS_NewInt64(c, (int64_t)pagealloc_lowest()));
+	JS_SetPropertyStr(c, res, "pagesMapped", JS_NewInt64(c, (int64_t)pagealloc_mapped()));
 	JS_SetPropertyStr(c, res, "appFree", JS_NewInt64(c, (int64_t)osGetMemRegionFree(MEMREGION_APPLICATION)));
 	return res;
 }
@@ -289,7 +455,7 @@ static JSValue js_rt_linear_free(JSContext* c, JSValueConst this_val, int argc, 
 
 static JSValue js_rt_gc(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-	JS_RunGC(rt);
+	js_collect_garbage();
 	return JS_UNDEFINED;
 }
 
@@ -301,9 +467,40 @@ static JSValue js_rt_flush(JSContext* c, JSValueConst this_val, int argc, JSValu
 }
 
 /* Frees unreachable objects now (called when memory runs short). */
+static u64 last_gc_ms;
 void js_collect_garbage(void)
 {
-	if (rt) JS_RunGC(rt);
+	if (!rt) return;
+	JS_RunGC(rt);
+	canvas_gc_done();
+	last_gc_ms = osGetTime();
+}
+
+/* After a frame: collect when canvases have taken another 24 MB, or when memory is short (at most
+ * every 3 s; a collection of a big game's heap takes ~0.4 s in Azahar). */
+static size_t mem_avail(void) { return osGetMemRegionFree(MEMREGION_APPLICATION) + mallinfo().fordblks; }
+
+static void collect_if_needed(void)
+{
+	const char* why = NULL;
+	/* Memory short: first pictures not drawn for 2 seconds or so give up their pixels (they're
+	 * decoded again when drawn), as a browser drops decoded images it isn't showing. */
+	if (mem_avail() < 12u * 1024 * 1024)
+	{
+		size_t freed = canvas_drop_idle_images(60, 16u * 1024 * 1024, mem_avail);
+		static int reported;
+		if (freed && reported++ < 30) log_printf("Memory short: dropped %u KB of pictures not drawn lately; %u KB free\n",
+			(unsigned)(freed / 1024), (unsigned)(mem_avail() / 1024));
+	}
+	if (canvas_bytes_since_gc() >= 24u * 1024 * 1024) why = "24 MB of new canvases";
+	else if (osGetTime() - last_gc_ms > 3000 && mem_avail() < 8u * 1024 * 1024) why = "memory low";
+	if (!why) return;
+	u64 t0 = osGetTime();
+	js_collect_garbage();
+	static int reported;
+	if (reported++ < 30)
+		log_printf("GC (%s): %llu ms, %u KB free after\n", why, (unsigned long long)(osGetTime() - t0),
+			(unsigned)((osGetMemRegionFree(MEMREGION_APPLICATION) + mallinfo().fordblks) / 1024));
 }
 
 static void define_globals(void)
@@ -325,6 +522,7 @@ static void define_globals(void)
 	JS_SetPropertyStr(ctx, rto, "memory", JS_NewCFunction(ctx, js_rt_memory, "memory", 0));
 	JS_SetPropertyStr(ctx, rto, "gc", JS_NewCFunction(ctx, js_rt_gc, "gc", 0));
 	JS_SetPropertyStr(ctx, rto, "linearFree", JS_NewCFunction(ctx, js_rt_linear_free, "linearFree", 0));
+	JS_SetPropertyStr(ctx, rto, "profile", JS_NewCFunction(ctx, js_rt_profile, "profile", 1));
 	JS_SetPropertyStr(ctx, rto, "flush", JS_NewCFunction(ctx, js_rt_flush, "flush", 0));
 	JS_SetPropertyStr(ctx, rto, "readBinary", JS_NewCFunction(ctx, js_rt_read_binary, "readBinary", 1));
 	JS_SetPropertyStr(ctx, rto, "writeText", JS_NewCFunction(ctx, js_rt_write_text, "writeText", 2));
@@ -338,9 +536,54 @@ static void define_globals(void)
 	JS_FreeValue(ctx, global);
 }
 
+/* QuickJS's memory: when an allocation fails, pictures not drawn this frame give up their pixels
+ * (canvas.c decodes them again when drawn) and it is tried again. No garbage collection here: this
+ * runs inside QuickJS's allocator. */
+void log_alloc_failure(const char* who, size_t n)
+{
+	static int reported;
+	if (reported++ >= 40) return;
+	struct mallinfo mi = mallinfo();
+	log_printf("allocation failed (%s): %u bytes; app free %u KB, heap gaps %u KB (largest?), heap up to %08lx, big blocks from %08lx (%u KB mapped)\n",
+		who, (unsigned)n, (unsigned)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024), (unsigned)(mi.fordblks / 1024),
+		(unsigned long)(OS_HEAP_AREA_BEGIN + __ctru_heap_size), (unsigned long)pagealloc_lowest(), (unsigned)(pagealloc_mapped() / 1024));
+}
+
+static void* js_mem_malloc(void* opaque, size_t n)
+{
+	void* p = malloc(n);
+	int stage = 0;
+	if (!p && n) log_alloc_failure("js malloc", n);
+	while (!p && n && canvas_make_room(&stage, n, false)) p = malloc(n);
+	return p;
+}
+static void* js_mem_calloc(void* opaque, size_t count, size_t n)
+{
+	void* p = calloc(count, n);
+	int stage = 0;
+	if (!p && count && n) log_alloc_failure("js calloc", count * n);
+	while (!p && count && n && canvas_make_room(&stage, count * n, false)) p = calloc(count, n);
+	return p;
+}
+/* (GCC warns that old is used after realloc: only when realloc failed, and then old is still valid.) */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuse-after-free"
+static void* js_mem_realloc(void* opaque, void* old, size_t n)
+{
+	void* p = realloc(old, n);
+	int stage = 0;
+	if (!p && n) log_alloc_failure("js realloc", n);
+	while (!p && n && canvas_make_room(&stage, n, false)) p = realloc(old, n);
+	return p;
+}
+#pragma GCC diagnostic pop
+static void js_mem_free(void* opaque, void* p) { free(p); }
+static size_t js_mem_usable_size(const void* p) { return 0; }
+static const JSMallocFunctions js_mem = { js_mem_calloc, js_mem_malloc, js_mem_free, js_mem_realloc, js_mem_usable_size };
+
 bool js_init(void)
 {
-	rt = JS_NewRuntime();
+	rt = JS_NewRuntime2(&js_mem, NULL);
 	if (!rt) return false;
 	/* main.c gives the main thread a 1 MB stack; leave room for the C code under the scripts. */
 	JS_SetMaxStackSize(rt, 768 * 1024);
@@ -401,6 +644,8 @@ static void main_loop(void)
 		frame_start = osGetTime();
 		JSValue r = JS_Call(ctx, frame, global, 1, &arg);
 		frame_start = 0;
+		collect_if_needed();
+		fit_gc_threshold();
 		if (JS_IsException(r))
 		{
 			log_exception("the game loop");
@@ -421,7 +666,12 @@ static void main_loop(void)
 void js_run_boot(void)
 {
 	if (!run_linked("browser.js", browser_js, browser_js_size)) return;
-	if (!run_linked("boot.js", boot_js, boot_js_size)) return;
+	frame_start = osGetTime();   /* the watchdog also covers start-up (the page's scripts run here) */
+	watchdog_ms = 30000;
+	bool booted = run_linked("boot.js", boot_js, boot_js_size);
+	frame_start = 0;
+	watchdog_ms = 5000;
+	if (!booted) return;
 	main_loop();
 }
 

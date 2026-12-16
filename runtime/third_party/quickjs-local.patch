@@ -1,5 +1,58 @@
+diff --git a/cutils.h b/cutils.h
+index d441bba..aa6af5f 100644
+--- a/cutils.h
++++ b/cutils.h
+@@ -303,6 +303,40 @@ static inline void put_u64(uint8_t *tab, uint64_t val)
+     memcpy(tab, &val, sizeof(val));
+ }
+ 
++#if defined(__arm__) && !defined(__ARM_FEATURE_UNALIGNED)
++/* RpgMV3DS: built without unaligned access, gcc turns these small memcpy calls into real calls,
++   several per bytecode instruction. Byte loads and stores are inline and work at any alignment
++   (little-endian). */
++static inline uint32_t get_u32(const uint8_t *tab)
++{
++    return tab[0] | (tab[1] << 8) | (tab[2] << 16) | ((uint32_t)tab[3] << 24);
++}
++
++static inline int32_t get_i32(const uint8_t *tab)
++{
++    return (int32_t)get_u32(tab);
++}
++
++static inline void put_u32(uint8_t *tab, uint32_t val)
++{
++    tab[0] = val; tab[1] = val >> 8; tab[2] = val >> 16; tab[3] = val >> 24;
++}
++
++static inline uint32_t get_u16(const uint8_t *tab)
++{
++    return tab[0] | (tab[1] << 8);
++}
++
++static inline int32_t get_i16(const uint8_t *tab)
++{
++    return (int16_t)(tab[0] | (tab[1] << 8));
++}
++
++static inline void put_u16(uint8_t *tab, uint16_t val)
++{
++    tab[0] = val; tab[1] = val >> 8;
++}
++#else
+ static inline uint32_t get_u32(const uint8_t *tab)
+ {
+     uint32_t v;
+@@ -340,6 +374,7 @@ static inline void put_u16(uint8_t *tab, uint16_t val)
+ {
+     memcpy(tab, &val, sizeof(val));
+ }
++#endif
+ 
+ static inline uint32_t get_u8(const uint8_t *tab)
+ {
 diff --git a/quickjs.c b/quickjs.c
-index 8cbc85e..77a8074 100644
+index 8cbc85e..b8354ac 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -560,6 +560,12 @@ enum {
@@ -41,7 +94,49 @@ index 8cbc85e..77a8074 100644
      JS_FreeValue(ctx, ctx->global_var_obj);
  
      JS_FreeValue(ctx, ctx->throw_type_error);
-@@ -49888,6 +49899,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -49678,6 +49689,41 @@ exception:
+     return JS_EXCEPTION;
+ }
+ 
++/* RpgMV3DS: the flags string of a regexp, as match/replace/split read it. Reading the flags property
++   runs the flags getter, which reads eight more properties by name. For a plain RegExp (no own
++   property but lastIndex, RegExp.prototype as its prototype, the built-in flags getter there) the
++   same string comes from the compiled flags. Anything else reads the property as before. */
++static JSValue js_regexp_flags_string(JSContext *ctx, JSValueConst rx)
++{
++    if (JS_VALUE_GET_TAG(rx) == JS_TAG_OBJECT) {
++        JSObject *p = JS_VALUE_GET_OBJ(rx);
++        if (p->class_id == JS_CLASS_REGEXP && p->shape->prop_count == 1 &&
++            JS_VALUE_GET_TAG(ctx->class_proto[JS_CLASS_REGEXP]) == JS_TAG_OBJECT &&
++            p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP])) {
++            JSProperty *pr;
++            JSShapeProperty *prs = find_own_property(&pr, p->shape->proto, JS_ATOM_flags);
++            if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && pr->u.getset.getter &&
++                pr->u.getset.getter->class_id == JS_CLASS_C_FUNCTION &&
++                pr->u.getset.getter->u.cfunc.c_function.getter == js_regexp_get_flags) {
++                int f = lre_get_flags(str8(p->u.regexp.bytecode));
++                char str[8], *q = str;
++                if (f & LRE_FLAG_INDICES) *q++ = 'd';
++                if (f & LRE_FLAG_GLOBAL) *q++ = 'g';
++                if (f & LRE_FLAG_IGNORECASE) *q++ = 'i';
++                if (f & LRE_FLAG_MULTILINE) *q++ = 'm';
++                if (f & LRE_FLAG_DOTALL) *q++ = 's';
++                if (f & LRE_FLAG_UNICODE) *q++ = 'u';
++                if (f & LRE_FLAG_UNICODE_SETS) *q++ = 'v';
++                if (f & LRE_FLAG_STICKY) *q++ = 'y';
++                if (q == str)
++                    return js_empty_string(ctx->rt);
++                return js_new_string8_len(ctx, str, q - str);
++            }
++        }
++    }
++    return JS_ToStringFree(ctx, JS_GetProperty(ctx, rx, JS_ATOM_flags));
++}
++
+ static JSValue js_regexp_toString(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+ {
+@@ -49888,6 +49934,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
              }
          }
          index = (capture[0] - str_buf) >> shift;
@@ -60,7 +155,55 @@ index 8cbc85e..77a8074 100644
          props[0].u.value = js_int32(capture_count); // length
          props[1].u.value = js_int32(index);         // index
          props[2].u.value = str_val;                 // input
-@@ -50851,9 +50874,60 @@ done:
+@@ -50127,6 +50185,14 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
+     method = JS_GetProperty(ctx, r, JS_ATOM_exec);
+     if (JS_IsException(method))
+         return method;
++    /* RpgMV3DS: the built-in exec, called directly */
++    if (JS_VALUE_GET_TAG(method) == JS_TAG_OBJECT &&
++        JS_VALUE_GET_OBJ(method)->class_id == JS_CLASS_C_FUNCTION &&
++        JS_VALUE_GET_OBJ(method)->u.cfunc.c_function.generic == js_regexp_exec &&
++        js_get_regexp(ctx, r, false)) {
++        JS_FreeValue(ctx, method);
++        return js_regexp_exec(ctx, r, 1, &s);
++    }
+     if (JS_IsFunction(ctx, method)) {
+         ret = JS_CallFree(ctx, method, r, 1, &s);
+         if (JS_IsException(ret))
+@@ -50175,10 +50241,7 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
+     if (JS_IsException(S))
+         goto exception;
+ 
+-    flags = JS_GetProperty(ctx, rx, JS_ATOM_flags);
+-    if (JS_IsException(flags))
+-        goto exception;
+-    flags = JS_ToStringFree(ctx, flags);
++    flags = js_regexp_flags_string(ctx, rx);   /* RpgMV3DS: was the flags property */
+     if (JS_IsException(flags))
+         goto exception;
+     p = JS_VALUE_GET_STRING(flags);
+@@ -50510,10 +50573,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+         rp = JS_VALUE_GET_STRING(rep_val);
+     }
+ 
+-    flags = JS_GetProperty(ctx, rx, JS_ATOM_flags);
+-    if (JS_IsException(flags))
+-        goto exception;
+-    flags = JS_ToStringFree(ctx, flags);
++    flags = js_regexp_flags_string(ctx, rx);   /* RpgMV3DS: was the flags property */
+     if (JS_IsException(flags))
+         goto exception;
+     p = JS_VALUE_GET_STRING(flags);
+@@ -50745,7 +50805,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+     ctor = JS_SpeciesConstructor(ctx, rx, ctx->regexp_ctor);
+     if (JS_IsException(ctor))
+         goto exception;
+-    flags = JS_ToStringFree(ctx, JS_GetProperty(ctx, rx, JS_ATOM_flags));
++    flags = js_regexp_flags_string(ctx, rx);   /* RpgMV3DS: was the flags property */
+     if (JS_IsException(flags))
+         goto exception;
+     strp = JS_VALUE_GET_STRING(flags);
+@@ -50851,9 +50911,60 @@ done:
      return A;
  }
  

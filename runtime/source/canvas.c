@@ -25,10 +25,15 @@ extern volatile const char* native_op;   /* js.c watchdog */
 /* Time spent in each kind of drawing, for the slow-frame log (RT.canvasTimes() reads and resets). */
 enum { PROF_FILL_RECT, PROF_CLEAR, PROF_DRAW_IMAGE, PROF_TEXT, PROF_FILL, PROF_STROKE, PROF_PIXELS, PROF_PRESENT, PROF_N };
 static const char* const prof_names[PROF_N] = { "fillRect", "clearRect", "drawImage", "text", "fill", "stroke", "pixels", "screen" };
-static u64 prof_ticks[PROF_N];
+static u64 prof_ticks[PROF_N], period_ticks[PROF_N];
+static u32 period_calls[PROF_N];
 static int trace_left;   /* RT.traceCanvas(n): log the next n fillRect calls */
+static int slow_logged;  /* drawImage/fillRect calls over 30 ms are logged, the first 60 of them */
+#define SLOW_TICKS (SYSCLOCK_ARM11 / 1000 * 30)
 static u32 prof_calls[PROF_N];
-#define PROF(i, stmt) do { u64 prof_t0_ = svcGetSystemTick(); stmt; prof_ticks[i] += svcGetSystemTick() - prof_t0_; prof_calls[i]++; } while (0)
+static u32 fills_dropped, fills_queued;   /* queued fills (see fill_queue) */
+#define PROF(i, stmt) do { u64 prof_t0_ = svcGetSystemTick(); stmt; u64 prof_d_ = svcGetSystemTick() - prof_t0_; \
+	prof_ticks[i] += prof_d_; prof_calls[i]++; period_ticks[i] += prof_d_; period_calls[i]++; } while (0)
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -53,7 +58,7 @@ static int to_int(JSContext* ctx, int* out, JSValueConst v)
 static JSClassID surface_class, context_class, gradient_class, pattern_class;
 
 /* Pixel memory held by all surfaces, for the memory log. */
-static size_t surf_count, surf_bytes;
+static size_t surf_count, surf_bytes, surf_since_gc;
 static Surface* surf_list;
 
 static void surf_link(Surface* s)
@@ -75,15 +80,129 @@ static void surf_unlink(Surface* s)
 /* malloc/calloc that, when memory is short, collects JS garbage (unreachable canvases may still
  * hold pixels) and tries once more. */
 void js_collect_garbage(void);   /* js.c */
+void log_alloc_failure(const char* who, size_t n);   /* js.c */
+static void scache_free(Surface* src);
+static bool scache_drop_one(void);
 static void* alloc_retry(size_t n, bool zero)
 {
 	void* p = zero ? calloc(n, 1) : malloc(n);
-	if (!p && n)
-	{
-		js_collect_garbage();
+	int stage = 0;
+	if (!p && n) log_alloc_failure("canvas", n);
+	while (!p && n && canvas_make_room(&stage, n, true))
 		p = zero ? calloc(n, 1) : malloc(n);
-	}
 	return p;
+}
+
+static JSContext* canvas_ctx;
+static uint32_t canvas_frame;   /* bumped by RT.present */
+static size_t img_dropped, img_dropped_bytes, img_redecoded;
+static u64 img_redecode_ms;
+
+/* The bytes of an ArrayBuffer or Uint8Array, or NULL. */
+static const uint8_t* buffer_bytes(JSContext* ctx, JSValueConst v, size_t* size)
+{
+	uint8_t* buf = JS_GetArrayBuffer(ctx, size, v);
+	if (!buf) { JS_FreeValue(ctx, JS_GetException(ctx)); buf = JS_GetUint8Array(ctx, size, v); }
+	if (!buf) JS_FreeValue(ctx, JS_GetException(ctx));
+	return buf;
+}
+
+static bool image_droppable(const Surface* s) { return s->image && s->px && (s->src_path || !JS_IsUndefined(s->src_buf)); }
+
+static void image_drop(Surface* s)
+{
+	size_t n = (size_t)s->w * s->h * 4;
+	free(s->px);
+	s->px = NULL;
+	surf_bytes -= n;
+	img_dropped++;
+	img_dropped_bytes += n;
+}
+
+/* The droppable picture not drawn for at least idle frames: the least recently drawn, or with
+ * lowest, the one lowest in memory (right above the heap, where freeing it lets the heap grow). */
+static Surface* image_pick(uint32_t idle, bool lowest)
+{
+	Surface* best = NULL;
+	for (Surface* s = surf_list; s; s = s->next)
+	{
+		if (!image_droppable(s) || canvas_frame - s->last_use < idle) continue;
+		if (!best || (lowest ? (uintptr_t)s->px < (uintptr_t)best->px : (int32_t)(s->last_use - best->last_use) < 0)) best = s;
+	}
+	return best;
+}
+
+bool canvas_make_room(int* stage, size_t want, bool may_collect)
+{
+	bool small = want < 128 * 1024;   /* comes from the heap (pagealloc.c), which may only need room to grow */
+	for (;;)
+	{
+		Surface* s;
+		switch (*stage)
+		{
+		case 0:   /* scaled copies (drawImage caches), then pictures not drawn for a while */
+			if (scache_drop_one()) return true;
+			if ((s = image_pick(60, small))) { image_drop(s); return true; }
+			(*stage)++;
+			break;
+		case 1:   /* unreachable canvases */
+			(*stage)++;
+			if (may_collect) { js_collect_garbage(); return true; }
+			break;
+		case 2:   /* any picture not drawn this frame */
+			if ((s = image_pick(1, small))) { image_drop(s); return true; }
+			(*stage)++;
+			break;
+		default:
+			return false;
+		}
+	}
+}
+
+size_t canvas_drop_idle_images(uint32_t idle_frames, size_t enough, size_t (*avail)(void))
+{
+	size_t freed = 0;
+	Surface* s;
+	while (avail() < enough && (s = image_pick(idle_frames, false)))
+	{
+		freed += (size_t)s->w * s->h * 4;
+		image_drop(s);
+	}
+	return freed;
+}
+
+static uint8_t* decode_from(JSContext* ctx, const char* path, JSValueConst buf_val, int* w, int* h)
+{
+	int n;
+	if (path) return stbi_load(path, w, h, &n, 4);
+	size_t size;
+	const uint8_t* buf = buffer_bytes(ctx, buf_val, &size);
+	return buf ? stbi_load_from_memory(buf, (int)size, w, h, &n, 4) : NULL;
+}
+
+static void premultiply(uint32_t* px, size_t n);
+
+/* Decodes a dropped picture again. */
+static bool image_redecode(Surface* s)
+{
+	u64 t0 = osGetTime();
+	int w = 0, h = 0, stage = 0;
+	uint8_t* data;
+	while (!(data = decode_from(canvas_ctx, s->src_path, s->src_buf, &w, &h)) && canvas_make_room(&stage, (size_t)s->w * s->h * 8, true))
+		;
+	if (data && (w != s->w || h != s->h)) { stbi_image_free(data); data = NULL; }
+	if (!data)
+	{
+		static int reported;
+		if (reported++ < 10) log_printf("Can't decode a %dx%d picture again (%s): not drawn\n", s->w, s->h, stbi_failure_reason());
+		return false;
+	}
+	s->px = (uint32_t*)data;
+	premultiply(s->px, (size_t)w * h);
+	surf_bytes += (size_t)w * h * 4;
+	img_redecoded++;
+	img_redecode_ms += osGetTime() - t0;
+	return true;
 }
 
 static void surface_finalizer(JSRuntime* rt, JSValue val)
@@ -92,11 +211,21 @@ static void surface_finalizer(JSRuntime* rt, JSValue val)
 	if (!s) return;
 	surf_unlink(s);
 	if (s->px) surf_bytes -= (size_t)s->w * s->h * 4;
+	free(s->pending);
 	free(s->px);
+	free(s->src_path);
+	JS_FreeValueRT(rt, s->src_buf);
+	scache_free(s);
 	free(s);
 }
 
-static JSClassDef surface_def = { "Surface", .finalizer = surface_finalizer };
+static void surface_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark)
+{
+	Surface* s = JS_GetOpaque(val, surface_class);
+	if (s) JS_MarkValue(rt, s->src_buf, mark);
+}
+
+static JSClassDef surface_def = { "Surface", .finalizer = surface_finalizer, .gc_mark = surface_mark };
 
 Surface* surface_get(JSValueConst v)
 {
@@ -107,16 +236,35 @@ Surface* surface_get(JSValueConst v)
 /* A canvas gets its pixel memory when something is first drawn on it, and gives it back when it is
  * cleared whole: until then it is transparent. Games make many full-screen canvases (one per
  * window) that stay empty or are cleared when their window closes. */
+static void surface_drop_pending(Surface* s);
+static void surface_flush(Surface* s);
+
 static void surface_release(Surface* s)
 {
+	surface_drop_pending(s);
 	if (!s->px) return;
 	free(s->px);
 	s->px = NULL;
 	surf_bytes -= (size_t)s->w * s->h * 4;
 }
 
+/* Pixels to draw on or read: queued fills drawn first. */
+static bool surface_alloc_px(Surface* s);
 static bool surface_ensure(Surface* s)
 {
+	if (!surface_alloc_px(s)) return false;
+	surface_flush(s);
+	return true;
+}
+
+/* Pixel memory, without drawing queued fills (for queueing more). */
+static bool surface_alloc_px(Surface* s)
+{
+	if (s->image)
+	{
+		s->last_use = canvas_frame;
+		return s->px || image_redecode(s);
+	}
 	if (s->px) return true;
 	if (!s->w || !s->h) return false;
 	s->px = alloc_retry((size_t)s->w * s->h * 4, true);
@@ -130,11 +278,17 @@ static bool surface_ensure(Surface* s)
 	return true;
 }
 
+/* Canvas memory allocated since the last garbage collection: js.c collects after 24 MB, since QuickJS
+ * doesn't see pixel memory and unreachable canvases would otherwise wait for its next collection. */
+size_t canvas_bytes_since_gc(void) { return surf_since_gc; }
+void canvas_gc_done(void) { surf_since_gc = 0; }
+
 static bool surface_alloc(Surface* s, int w, int h)
 {
 	if (w < 0) w = 0;
 	if (h < 0) h = 0;
 	if (w > 8192 || h > 8192) return false;
+	if ((size_t)w * h > (size_t)s->w * s->h) surf_since_gc += ((size_t)w * h - (size_t)s->w * s->h) * 4;   /* new canvas space */
 	surface_release(s);
 	s->w = w;
 	s->h = h;
@@ -146,6 +300,7 @@ static JSValue surface_new_value(JSContext* ctx, int w, int h, Surface** out)
 {
 	Surface* s = calloc(1, sizeof(Surface));
 	if (!s) return JS_ThrowOutOfMemory(ctx);
+	s->src_buf = JS_UNDEFINED;
 	if (!surface_alloc(s, w, h)) { free(s); return JS_ThrowRangeError(ctx, "can't make a %dx%d canvas (out of memory?)", w, h); }
 	JSValue obj = JS_NewObjectClass(ctx, surface_class);
 	if (JS_IsException(obj)) { free(s); return obj; }
@@ -215,43 +370,47 @@ static void premultiply(uint32_t* px, size_t n)
 	}
 }
 
-/* RT.decodeImage(pathOrArrayBuffer): a Surface with the picture, or null (the reason is logged). */
+/* RT.decodeImage(pathOrArrayBuffer): a Surface with the picture, or null (the reason is logged).
+ * The surface keeps the path or the bytes, to decode the picture again after dropping its pixels. */
 static JSValue js_decode_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-	int w, h, n;
-	uint8_t* data = NULL;
+	int w = 0, h = 0, stage = 0;
+	const char* path = NULL;
+	size_t size = 0;
 	if (JS_IsString(argv[0]))
 	{
-		const char* path = JS_ToCString(ctx, argv[0]);
+		path = JS_ToCString(ctx, argv[0]);
 		if (!path) return JS_EXCEPTION;
-		data = stbi_load(path, &w, &h, &n, 4);
-		if (!data) { js_collect_garbage(); data = stbi_load(path, &w, &h, &n, 4); }
-		if (!data) log_printf("Can't decode image %s: %s\n", path, stbi_failure_reason());
-		JS_FreeCString(ctx, path);
 	}
-	else
+	else if (!buffer_bytes(ctx, argv[0], &size))
+		return JS_ThrowTypeError(ctx, "decodeImage: expected a path or an ArrayBuffer");
+	uint8_t* data;
+	while (!(data = decode_from(ctx, path, argv[0], &w, &h)) && canvas_make_room(&stage, size * 8 + 1024 * 1024, true))
+		;
+	if (!data)
 	{
-		size_t size;
-		uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
-		if (!buf) { JS_FreeValue(ctx, JS_GetException(ctx)); buf = JS_GetUint8Array(ctx, &size, argv[0]); }
-		if (!buf) return JS_ThrowTypeError(ctx, "decodeImage: expected a path or an ArrayBuffer");
-		data = stbi_load_from_memory(buf, (int)size, &w, &h, &n, 4);
-		if (!data) { js_collect_garbage(); buf = JS_GetArrayBuffer(ctx, &size, argv[0]); if (!buf) { JS_FreeValue(ctx, JS_GetException(ctx)); buf = JS_GetUint8Array(ctx, &size, argv[0]); }
-			if (buf) data = stbi_load_from_memory(buf, (int)size, &w, &h, &n, 4); }
-		if (!data) log_printf("Can't decode image from memory (%u bytes): %s\n", (unsigned)size, stbi_failure_reason());
+		if (path) log_printf("Can't decode image %s: %s\n", path, stbi_failure_reason());
+		else log_printf("Can't decode image from memory (%u bytes): %s\n", (unsigned)size, stbi_failure_reason());
 	}
+	Surface* s = data ? calloc(1, sizeof(Surface)) : NULL;
+	char* keep_path = s && path ? strdup(path) : NULL;
+	if (path) JS_FreeCString(ctx, path);
 	if (!data) return JS_NULL;
-	Surface* s = calloc(1, sizeof(Surface));
-	if (!s) { stbi_image_free(data); return JS_ThrowOutOfMemory(ctx); }
+	if (!s || (path && !keep_path)) { free(s); free(keep_path); stbi_image_free(data); return JS_ThrowOutOfMemory(ctx); }
 	s->w = w;
 	s->h = h;
 	s->px = (uint32_t*)data;   /* stb_image allocates with malloc, so free() works */
 	premultiply(s->px, (size_t)w * h);
+	s->image = 1;
+	s->last_use = canvas_frame;
+	s->src_path = keep_path;
+	s->src_buf = keep_path ? JS_UNDEFINED : JS_DupValue(ctx, argv[0]);
 	JSValue obj = JS_NewObjectClass(ctx, surface_class);
-	if (JS_IsException(obj)) { free(s->px); free(s); return obj; }
+	if (JS_IsException(obj)) { JS_FreeValue(ctx, s->src_buf); free(s->src_path); free(s->px); free(s); return obj; }
 	JS_SetOpaque(obj, s);
 	surf_link(s);
 	surf_bytes += (size_t)w * h * 4;
+	surf_since_gc += (size_t)w * h * 4;
 	return obj;
 }
 
@@ -259,11 +418,13 @@ static JSValue js_decode_image(JSContext* ctx, JSValueConst this_val, int argc, 
 static Surface* source_surface(JSContext* ctx, JSValueConst v)
 {
 	Surface* s = JS_GetOpaque(v, surface_class);
-	if (s) return s;
-	if (!JS_IsObject(v)) return NULL;
-	JSValue inner = JS_GetPropertyStr(ctx, v, "_surface");
-	s = JS_GetOpaque(inner, surface_class);
-	JS_FreeValue(ctx, inner);
+	if (!s && JS_IsObject(v))
+	{
+		JSValue inner = JS_GetPropertyStr(ctx, v, "_surface");
+		s = JS_GetOpaque(inner, surface_class);
+		JS_FreeValue(ctx, inner);
+	}
+	if (s && s->image) surface_alloc_px(s);   /* marks it drawn this frame, and decodes it again if it was dropped */
 	return s;
 }
 
@@ -820,22 +981,49 @@ static inline uint32_t uqadd8(uint32_t a, uint32_t b)
 	return r;
 }
 
+/* Saturating subtract of four bytes: max(a - b, 0) in each. */
+static inline uint32_t uqsub8(uint32_t a, uint32_t b)
+{
+	uint32_t r;
+	__asm__("uqsub8 %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+	return r;
+}
+
 /* Composites premultiplied src over dst with the given operation. */
-static inline uint32_t blend(int op, uint32_t s, uint32_t d)
+/* source-over on premultiplied pixels, inline in every loop */
+static inline __attribute__((always_inline)) uint32_t over(uint32_t s, uint32_t d)
+{
+	uint32_t sa = s >> 24;
+	if (sa == 255) return s;
+	if (sa == 0) return d;
+	uint32_t inv = 255 - sa;
+	uint32_t rb = (d & 0x00FF00FF) * inv, ag = ((d >> 8) & 0x00FF00FF) * inv;
+	rb = ((rb + 0x00800080 + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
+	ag = ((ag + 0x00800080 + ((ag >> 8) & 0x00FF00FF))) & 0xFF00FF00;
+	return s + (rb | ag);
+}
+
+static uint32_t blend_other(int op, uint32_t s, uint32_t d) __attribute__((noinline));
+
+/* Compositing one pixel. The common operations are inline (with op constant in a loop the compiler
+ * keeps just one); the rest go through blend_other. */
+static inline __attribute__((always_inline)) uint32_t blend(int op, uint32_t s, uint32_t d)
+{
+	if (op == OP_SOURCE_OVER) return over(s, d);
+	if (op == OP_COPY) return s;
+	if (op == OP_LIGHTER) return uqadd8(s, d);
+	if (op == OP_MULTIPLY && (s >> 24) == 255 && (d >> 24) == 255)
+		return div255((s & 0xFF) * (d & 0xFF)) | div255(((s >> 8) & 0xFF) * ((d >> 8) & 0xFF)) << 8 |
+			div255(((s >> 16) & 0xFF) * ((d >> 16) & 0xFF)) << 16 | 0xFF000000u;
+	return blend_other(op, s, d);
+}
+
+static uint32_t blend_other(int op, uint32_t s, uint32_t d)
 {
 	uint32_t sa = s >> 24, da = d >> 24;
 	switch (op)
 	{
-	case OP_SOURCE_OVER:
-	{
-		if (sa == 255) return s;
-		if (sa == 0) return d;
-		uint32_t inv = 255 - sa;
-		uint32_t rb = (d & 0x00FF00FF) * inv, ag = ((d >> 8) & 0x00FF00FF) * inv;
-		rb = ((rb + 0x00800080 + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
-		ag = ((ag + 0x00800080 + ((ag >> 8) & 0x00FF00FF))) & 0xFF00FF00;
-		return s + (rb | ag);
-	}
+	case OP_SOURCE_OVER: return over(s, d);
 	case OP_COPY: return s;
 	case OP_LIGHTER: return uqadd8(s, d);
 	case OP_MULTIPLY:
@@ -843,6 +1031,10 @@ static inline uint32_t blend(int op, uint32_t s, uint32_t d)
 			return div255((s & 0xFF) * (d & 0xFF)) | div255(((s >> 8) & 0xFF) * ((d >> 8) & 0xFF)) << 8 |
 				div255(((s >> 16) & 0xFF) * ((d >> 16) & 0xFF)) << 16 | 0xFF000000u;
 		break;
+	/* both opaque: per-byte |s - d|, min and max (ToneSprite inverts the screen with 'difference') */
+	case OP_DIFFERENCE: if (sa == 255 && da == 255) return uqsub8(s, d) | uqsub8(d, s) | 0xFF000000u; break;
+	case OP_DARKEN: if (sa == 255 && da == 255) return s - uqsub8(s, d); break;
+	case OP_LIGHTEN: if (sa == 255 && da == 255) return d + uqsub8(s, d); break;
 	default: break;
 	}
 	uint32_t out = 0;
@@ -897,6 +1089,45 @@ static inline uint32_t scale_px(uint32_t p, uint32_t k)
 	return rb | ag;
 }
 
+/* --- row loops for 1:1 drawImage: small functions so each loop keeps everything in registers -- */
+static void __attribute__((noinline)) row_over(uint32_t* restrict d, const uint32_t* restrict s, int n)
+{
+	for (int i = 0; i < n; i++)
+	{
+		uint32_t p = s[i], a = p >> 24;
+		if (a == 255) d[i] = p;
+		else if (a) d[i] = over(p, d[i]);
+	}
+}
+
+static void __attribute__((noinline)) row_over_alpha(uint32_t* restrict d, const uint32_t* restrict s, int n, uint32_t ga)
+{
+	for (int i = 0; i < n; i++)
+	{
+		uint32_t p = s[i];
+		if (p) d[i] = over(scale_px(p, ga), d[i]);
+	}
+}
+
+static void __attribute__((noinline)) row_lighter(uint32_t* restrict d, const uint32_t* restrict s, int n)
+{
+	for (int i = 0; i < n; i++) d[i] = uqadd8(s[i], d[i]);
+}
+
+static void __attribute__((noinline)) row_lighter_alpha(uint32_t* restrict d, const uint32_t* restrict s, int n, uint32_t ga)
+{
+	for (int i = 0; i < n; i++)
+	{
+		uint32_t p = s[i];
+		if (p) d[i] = uqadd8(scale_px(p, ga), d[i]);
+	}
+}
+
+static void __attribute__((noinline)) row_multiply(uint32_t* restrict d, const uint32_t* restrict s, int n)
+{
+	for (int i = 0; i < n; i++) d[i] = blend(OP_MULTIPLY, s[i], d[i]);
+}
+
 /* --- paint sampling ------------------------------------------------------------------------ */
 
 typedef struct
@@ -912,6 +1143,7 @@ typedef struct
 	uint32_t plut[256];
 	float gx0, gy0, gdx, gdy, ginv_len2, gr0, ginv_span, gx1, gy1;
 	float th2[256];   /* radial: squared distance where step k+1 starts (th2[255] = infinity) */
+	bool radial;      /* copied from the gradient: a queued fill must not need the gradient object */
 } Sampler;
 
 static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext* ctx)
@@ -934,6 +1166,7 @@ static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext
 		if (sm->g && !sm->g->lut_ok) gradient_build_lut(sm->g);
 		if (!sm->g) { sm->type = PAINT_COLOR; sm->color = 0; return; }
 		const Gradient* g = sm->g;
+		sm->radial = g->radial;
 		for (int i = 0; i < 256; i++) sm->plut[i] = premul(g->lut[i], (int)ga);
 		double dx = g->x1 - g->x0, dy = g->y1 - g->y0, len2 = dx * dx + dy * dy;
 		sm->gx0 = (float)g->x0; sm->gy0 = (float)g->y0; sm->gdx = (float)dx; sm->gdy = (float)dy;
@@ -955,6 +1188,12 @@ static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext
 	else
 	{
 		sm->pat = JS_GetOpaque(p->obj, pattern_class);
+		if (sm->pat)
+		{
+			Surface* ps = JS_GetOpaque(sm->pat->surf_obj, surface_class);
+			if (ps && ps->image) surface_alloc_px(ps);   /* a dropped picture is decoded again */
+			else if (ps) surface_flush(ps);   /* the pattern's picture as drawn so far */
+		}
 		if (!sm->pat || !JS_GetOpaque(sm->pat->surf_obj, surface_class)) { sm->type = PAINT_COLOR; sm->color = 0; }
 	}
 }
@@ -968,7 +1207,7 @@ static inline uint32_t sample(const Sampler* sm, int x, int y)
 	if (sm->type == PAINT_GRADIENT)
 	{
 		float t;
-		if (!sm->g->radial)
+		if (!sm->radial)
 			t = ((ux - sm->gx0) * sm->gdx + (uy - sm->gy0) * sm->gdy) * sm->ginv_len2;
 		else
 		{
@@ -1118,13 +1357,17 @@ static void fill_radial_rows(Surface* s, const Sampler* sm, int op, int x0, int 
 	}
 }
 
+static void fill_exec(Surface* s, const Sampler* smp, int op, int x0, int y0, int x1, int y1);
+static void fill_queue(Surface* s, const Sampler* sm, int op, int x0, int y0, int x1, int y1);
+static void surface_flush(Surface* s);
+
 static void fill_rect(Ctx* c, double x, double y, double w, double h, const Paint* paint, bool clear)
 {
 	native_op = "fillRect";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
 	if (!s || w == 0 || h == 0) return;
-	if (clear ? !s->px : !surface_ensure(s)) return;
+	if (clear ? !s->px : !surface_alloc_px(s)) return;
 	if (w < 0) { x += w; w = -w; }
 	if (h < 0) { y += h; h = -h; }
 	if (!is_axis_aligned(st))
@@ -1163,12 +1406,66 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 	if (clear)
 	{
 		if (x0 == 0 && y0 == 0 && x1 == s->w && y1 == s->h) { surface_release(s); return; }
+		surface_flush(s);
 		for (int yy = y0; yy < y1; yy++) memset(s->px + yy * s->w + x0, 0, (x1 - x0) * 4);
 		return;
 	}
 	Sampler sm;
 	sampler_init(&sm, st, paint, c->ctx);
-	int op = st->op;
+	if (sm.type == PAINT_PATTERN) { surface_flush(s); fill_exec(s, &sm, st->op, x0, y0, x1, y1); }
+	else fill_queue(s, &sm, st->op, x0, y0, x1, y1);
+}
+
+/* A pattern moved but not scaled or turned (pixi's tiling sprites): each row is the pattern's row,
+ * copied in runs, with the pixels sample() would pick. False if the offset isn't constant along a row
+ * (float rounding), to sample pixel by pixel instead. */
+static bool fill_pattern_rows(Surface* s, const Sampler* sm, int op, int x0, int y0, int x1, int y1)
+{
+	const Surface* ps = JS_GetOpaque(sm->pat->surf_obj, surface_class);
+	if (!ps || !ps->px || !ps->w || !ps->h) return true;   /* transparent: over/lighter change nothing */
+	/* sample()'s arithmetic at both ends of a row */
+	float ux0 = sm->ia * (x0 + 0.5f) + sm->ic * (y0 + 0.5f) + sm->ie;
+	float ux1 = sm->ia * (x1 - 1 + 0.5f) + sm->ic * (y0 + 0.5f) + sm->ie;
+	int sx0 = (int)floor(ux0);
+	if ((int)floor(ux1) - sx0 != x1 - 1 - x0) return false;
+	for (int yy = y0; yy < y1; yy++)
+	{
+		float uy = sm->ib * (x0 + 0.5f) + sm->id * (yy + 0.5f) + sm->iff;
+		int sy = (int)floor(uy);
+		if (sm->pat->ry) { sy %= ps->h; if (sy < 0) sy += ps->h; } else if (sy < 0 || sy >= ps->h) continue;
+		const uint32_t* prow = ps->px + sy * ps->w;
+		uint32_t* row = s->px + yy * s->w;
+		int xx = x0, sx = sx0;
+		if (sm->pat->rx) { sx %= ps->w; if (sx < 0) sx += ps->w; }
+		else
+		{
+			/* only the pattern's own columns */
+			if (sx < 0) { xx -= sx; sx = 0; }
+			int end = x0 + (ps->w - sx0);
+			if (end < x1) x1 = end;
+		}
+		while (xx < x1)
+		{
+			int n = x1 - xx;
+			if (n > ps->w - sx) n = ps->w - sx;
+			if (n > 0)
+			{
+				if (op == OP_LIGHTER) row_lighter(row + xx, prow + sx, n);
+				else if (sm->alpha >= 256) row_over(row + xx, prow + sx, n);
+				else row_over_alpha(row + xx, prow + sx, n, sm->alpha);
+			}
+			xx += n;
+			sx = 0;
+			if (!sm->pat->rx) break;
+		}
+	}
+	return true;
+}
+
+/* Draws one rectangle fill (device pixels, clipped). */
+static void fill_exec(Surface* s, const Sampler* smp, int op, int x0, int y0, int x1, int y1)
+{
+	const Sampler sm = *smp;   /* the loops read it often: keep the fields within reach */
 	if (sm.type == PAINT_COLOR && (op == OP_COPY || (op == OP_SOURCE_OVER && (sm.color >> 24) == 255)))
 	{
 		for (int yy = y0; yy < y1; yy++) fill32(s->px + yy * s->w + x0, x1 - x0, sm.color);
@@ -1182,14 +1479,29 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 			uint32_t* row = s->px + yy * s->w;
 			if (op == OP_SOURCE_OVER) for (int xx = x0; xx < x1; xx++) row[xx] = blend(OP_SOURCE_OVER, c0, row[xx]);
 			else if (op == OP_LIGHTER) add32(row + x0, x1 - x0, c0);
+			/* an opaque colour over opaque pixels: the per-byte forms of blend(), one op per loop */
+#define OPAQUE_LOOP(OPC, EXPR) \
+			else if (op == OPC && (c0 >> 24) == 255) \
+				for (int xx = x0; xx < x1; xx++) { uint32_t d = row[xx]; row[xx] = (d >> 24) == 255 ? (EXPR) : blend(OPC, c0, d); }
+			OPAQUE_LOOP(OP_DIFFERENCE, uqsub8(c0, d) | uqsub8(d, c0) | 0xFF000000u)
+			OPAQUE_LOOP(OP_DARKEN, c0 - uqsub8(c0, d))
+			OPAQUE_LOOP(OP_LIGHTEN, d + uqsub8(c0, d))
+			OPAQUE_LOOP(OP_MULTIPLY, blend(OP_MULTIPLY, c0, d))
+#undef OPAQUE_LOOP
 			else for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, c0, row[xx]);
 		}
 		return;
 	}
-	if (sm.type == PAINT_GRADIENT && sm.g->radial && sm.ib == 0 && sm.ic == 0 && sm.ia != 0 && sm.ginv_span > 0)
+	if (sm.type == PAINT_GRADIENT && sm.radial && sm.ib == 0 && sm.ic == 0 && sm.ia != 0 && sm.ginv_span > 0)
 	{
 		fill_radial_rows(s, &sm, op, x0, y0, x1, y1);
 		return;
+	}
+	if (sm.type == PAINT_PATTERN && sm.ia == 1 && sm.ib == 0 && sm.ic == 0 && sm.id == 1 &&
+		(op == OP_SOURCE_OVER || (op == OP_LIGHTER && sm.alpha >= 256)))
+	{
+		bool done = fill_pattern_rows(s, &sm, op, x0, y0, x1, y1);
+		if (done) return;
 	}
 	for (int yy = y0; yy < y1; yy++)
 	{
@@ -1198,6 +1510,58 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 		else if (op == OP_SOURCE_OVER) for (int xx = x0; xx < x1; xx++) row[xx] = blend(OP_SOURCE_OVER, sample(&sm, xx, yy), row[xx]);
 		else for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, sample(&sm, xx, yy), row[xx]);
 	}
+}
+
+/* --- queued fills -------------------------------------------------------------------------------
+ * Rectangle fills with a colour or gradient wait in a short queue on their canvas, and are drawn in
+ * order as soon as anything reads the canvas or draws on it another way. A fill that covers the whole
+ * canvas with an opaque colour hides everything before it, so the fills queued before it are dropped
+ * unseen. Games that redraw a canvas on every logic update but show it once per frame (light masks,
+ * with several updates per frame when behind) then draw it once. The pixels are the same. */
+#define MAX_PENDING 32
+typedef struct { Sampler sm; int op, x0, y0, x1, y1; } FillRec;
+
+static void surface_drop_pending(Surface* s)
+{
+	fills_dropped += (u32)s->npending;
+	free(s->pending);
+	s->pending = NULL;
+	s->npending = 0;
+}
+
+static void surface_flush(Surface* s)
+{
+	if (!s->npending) return;
+	FillRec* r = s->pending;
+	int n = s->npending;
+	s->pending = NULL;   /* (fill_exec doesn't queue, but keep the queue out of reach while drawing) */
+	s->npending = 0;
+	if (s->px) for (int i = 0; i < n; i++)
+	{
+		u64 t0 = svcGetSystemTick();
+		fill_exec(s, &r[i].sm, r[i].op, r[i].x0, r[i].y0, r[i].x1, r[i].y1);
+		if (trace_left > 0)
+			log_printf("  queued fill on %dx%d: %d,%d-%d,%d type %d op %d color %08lx: %.2f ms\n", s->w, s->h, r[i].x0, r[i].y0, r[i].x1, r[i].y1,
+				r[i].sm.type, r[i].op, (unsigned long)r[i].sm.color, (double)(svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000.0));
+	}
+	free(r);
+}
+
+static void fill_queue(Surface* s, const Sampler* sm, int op, int x0, int y0, int x1, int y1)
+{
+	bool covers = x0 == 0 && y0 == 0 && x1 == s->w && y1 == s->h &&
+		sm->type == PAINT_COLOR && (op == OP_COPY || (op == OP_SOURCE_OVER && (sm->color >> 24) == 255));
+	if (covers) surface_drop_pending(s);
+	if (s->npending == MAX_PENDING) surface_flush(s);
+	if (!s->pending)
+	{
+		s->pending = malloc(sizeof(FillRec) * MAX_PENDING);
+		if (!s->pending) { fill_exec(s, sm, op, x0, y0, x1, y1); return; }
+	}
+	FillRec* r = (FillRec*)s->pending + s->npending++;
+	r->sm = *sm;
+	r->op = op; r->x0 = x0; r->y0 = y0; r->x1 = x1; r->y1 = y1;
+	fills_queued++;
 }
 
 /* --- polygon fill (non-zero winding, one sample per pixel) --------------------------------- */
@@ -1303,6 +1667,267 @@ static inline uint32_t bilinear(const Surface* src, double u, double v, int sx0,
 	return scale_px(top, 256 - fy) + scale_px(bot, fy);
 }
 
+/* How a drawImage maps device pixels into the source picture. */
+typedef struct
+{
+	const Surface* src;
+	int op;
+	uint32_t ga;
+	bool smooth;
+	double ia, ib, ic, id, ie, iff;   /* device -> user */
+	double sx, sy, sw, sh, dx, dy, inv_kx, inv_ky;
+	int isx0, isy0, isx1, isy1;
+} DrawMap;
+
+/* Any transform: each device pixel mapped back into the source. */
+static void draw_general_rows(Surface* s, const DrawMap* m, int x0, int y0, int x1, int y1)
+{
+	const Surface* src = m->src;
+	for (int y = y0; y < y1; y++)
+	{
+		uint32_t* drow = s->px + y * s->w;
+		double py = y + 0.5;
+		for (int x = x0; x < x1; x++)
+		{
+			double px = x + 0.5;
+			double uxx = m->ia * px + m->ic * py + m->ie, uyy = m->ib * px + m->id * py + m->iff;   /* user space */
+			double u = m->sx + (uxx - m->dx) * m->inv_kx, v = m->sy + (uyy - m->dy) * m->inv_ky;      /* source space */
+			if (u < m->sx || v < m->sy || u >= m->sx + m->sw || v >= m->sy + m->sh) continue;
+			uint32_t p;
+			if (m->smooth) p = bilinear(src, u, v, m->isx0, m->isy0, m->isx1, m->isy1);
+			else
+			{
+				int iu = (int)u, iv = (int)v;
+				if (iu >= src->w) iu = src->w - 1;
+				if (iv >= src->h) iv = src->h - 1;
+				p = src->px[iv * src->w + iu];
+			}
+			drow[x] = blend(m->op, scale_px(p, m->ga), drow[x]);
+		}
+	}
+}
+
+/* One row of a scaled drawImage: vrow holds the source row already blended vertically (indexed by
+ * source column); each pixel blends two of its columns. */
+static void __attribute__((noinline)) row_scaled_over(uint32_t* restrict d, const uint32_t* restrict vrow, const int32_t* restrict c0,
+	const int32_t* restrict c1, const int32_t* restrict cf, int n, uint32_t ga)
+{
+	for (int i = 0; i < n; i++)
+	{
+		int32_t f = cf[i];
+		if (f < 0) continue;
+		uint32_t p = f ? scale_px(vrow[c0[i]], 256 - (uint32_t)f) + scale_px(vrow[c1[i]], (uint32_t)f) : vrow[c0[i]];
+		if (ga < 256) p = scale_px(p, ga);
+		uint32_t a = p >> 24;
+		if (a == 255) d[i] = p;
+		else if (p) d[i] = over(p, d[i]);
+	}
+}
+
+static void __attribute__((noinline)) row_scaled_op(uint32_t* restrict d, const uint32_t* restrict vrow, const int32_t* restrict c0,
+	const int32_t* restrict c1, const int32_t* restrict cf, int n, uint32_t ga, int op)
+{
+	for (int i = 0; i < n; i++)
+	{
+		int32_t f = cf[i];
+		if (f < 0) continue;
+		uint32_t p = f ? scale_px(vrow[c0[i]], 256 - (uint32_t)f) + scale_px(vrow[c1[i]], (uint32_t)f) : vrow[c0[i]];
+		d[i] = blend(op, scale_px(p, ga), d[i]);
+	}
+}
+
+/* Scaled but not rotated: the source column depends only on x and the row only on y, so both are
+ * worked out once per column and per row (with draw_general_rows' arithmetic). With smoothing, the
+ * two source rows are blended once per row and then each pixel blends two columns: bilinear like
+ * draw_general_rows' but vertical first, so a channel can differ by a level or two. False if out of
+ * memory for the tables. */
+static bool draw_axis_rows(Surface* s, const DrawMap* m, int x0, int y0, int x1, int y1, int ox, int oy)
+{
+	const Surface* src = m->src;
+	const bool smooth = m->smooth;
+	const int sw = src->w;
+	int n = x1 - x0;
+	int32_t* tab = malloc((size_t)n * 3 * sizeof(int32_t) + (size_t)sw * sizeof(uint32_t));
+	if (!tab) return false;
+	int32_t *c0 = tab, *c1 = tab + n, *cf = tab + 2 * n;   /* left and right source column, weight of the right (-1: outside) */
+	uint32_t* vbuf = (uint32_t*)(tab + 3 * n);              /* the vertically blended source row */
+	int cmin = sw, cmax = -1;
+	double py0 = y0 + 0.5;
+	for (int i = 0; i < n; i++)
+	{
+		double px = x0 + i + 0.5;
+		double uxx = m->ia * px + m->ic * py0 + m->ie;
+		double u = m->sx + (uxx - m->dx) * m->inv_kx;
+		if (u < m->sx || u >= m->sx + m->sw) { cf[i] = -1; continue; }
+		int a, b, f;
+		if (smooth)
+		{
+			double uu = u - 0.5;
+			a = (int)floor(uu);
+			f = (int)((uu - a) * 256);
+			b = a + 1;
+			if (a < m->isx0) a = m->isx0;
+			if (b > m->isx1 - 1) b = m->isx1 - 1;
+			if (a > m->isx1 - 1) a = m->isx1 - 1;
+		}
+		else
+		{
+			a = (int)u;
+			if (a >= sw) a = sw - 1;
+			b = a;
+			f = 0;
+		}
+		c0[i] = a; c1[i] = b; cf[i] = f;
+		if (a < cmin) cmin = a;
+		if (b > cmax) cmax = b;
+	}
+	if (cmax < 0) { free(tab); return true; }
+	double px0 = x0 + 0.5;
+	int last_a = -1, last_b = -1;
+	uint32_t last_fy = 0;
+	for (int y = y0; y < y1; y++)
+	{
+		double py = y + 0.5;
+		double uyy = m->ib * px0 + m->id * py + m->iff;
+		double v = m->sy + (uyy - m->dy) * m->inv_ky;
+		if (v < m->sy || v >= m->sy + m->sh) continue;
+		int a, b;
+		uint32_t fy;
+		if (smooth)
+		{
+			double vv = v - 0.5;
+			a = (int)floor(vv);
+			fy = (uint32_t)((vv - a) * 256);
+			b = a + 1;
+			if (a < m->isy0) a = m->isy0;
+			if (b > m->isy1 - 1) b = m->isy1 - 1;
+			if (a > m->isy1 - 1) a = m->isy1 - 1;
+		}
+		else
+		{
+			a = (int)v;
+			if (a >= src->h) a = src->h - 1;
+			b = a;
+			fy = 0;
+		}
+		const uint32_t* vrow;
+		if (fy == 0 || a == b) vrow = src->px + a * sw;
+		else
+		{
+			if (a != last_a || b != last_b || fy != last_fy)
+			{
+				const uint32_t *r0 = src->px + a * sw, *r1 = src->px + b * sw;
+				for (int c = cmin; c <= cmax; c++) vbuf[c] = scale_px(r0[c], 256 - fy) + scale_px(r1[c], fy);
+				last_a = a; last_b = b; last_fy = fy;
+			}
+			vrow = vbuf;
+		}
+		uint32_t* drow = s->px + (y - oy) * s->w + (x0 - ox);   /* (ox, oy: where s sits on the device) */
+		if (m->op == OP_SOURCE_OVER) row_scaled_over(drow, vrow, c0, c1, cf, n, m->ga);
+		else row_scaled_op(drow, vrow, c0, c1, cf, n, m->ga, m->op);
+	}
+	free(tab);
+	return true;
+}
+
+/* A scaled drawImage that repeats unchanged (a fog layer, a stretched background) keeps its scaled
+ * pixels: the second identical draw (same picture version, mapping and device rectangle) stores
+ * them, and later ones blend them 1:1. Only for source-over and lighter, where the pixels outside
+ * the picture (0 here) change nothing. The source surface owns the cache. */
+typedef struct
+{
+	DrawMap m;           /* with src cleared and op/ga set to 0: what the pixels depend on */
+	int x0, y0, x1, y1;
+	uint32_t version;
+} ScaleKey;
+typedef struct
+{
+	ScaleKey key;
+	bool built;
+	uint32_t px[];
+} ScaleCache;
+
+static size_t scache_bytes, scache_hits, scache_builds;
+#define SCACHE_MAX (12u * 1024 * 1024)
+
+static size_t scache_size(const ScaleCache* c) { return c->built ? (size_t)(c->key.x1 - c->key.x0) * (c->key.y1 - c->key.y0) * 4 : 0; }
+
+static void scache_free(Surface* src)
+{
+	ScaleCache* c = src->scache;
+	if (!c) return;
+	scache_bytes -= scache_size(c);
+	free(c);
+	src->scache = NULL;
+}
+
+/* Drops one cache to free memory (canvas_make_room). */
+static bool scache_drop_one(void)
+{
+	for (Surface* it = surf_list; it; it = it->next)
+		if (it->scache && ((ScaleCache*)it->scache)->built) { scache_free(it); return true; }
+	return false;
+}
+
+static bool draw_scaled_cached(Surface* s, const DrawMap* m, int x0, int y0, int x1, int y1)
+{
+	Surface* src = (Surface*)m->src;
+	int n = x1 - x0, rows = y1 - y0;
+	if ((size_t)n * rows < 32 * 1024) return false;   /* small draws: not worth the memory */
+	ScaleKey key;
+	memset(&key, 0, sizeof(key));   /* padding too: compared with memcmp */
+	key.m.smooth = m->smooth;
+	key.m.ia = m->ia; key.m.ib = m->ib; key.m.ic = m->ic; key.m.id = m->id; key.m.ie = m->ie; key.m.iff = m->iff;
+	key.m.sx = m->sx; key.m.sy = m->sy; key.m.sw = m->sw; key.m.sh = m->sh; key.m.dx = m->dx; key.m.dy = m->dy;
+	key.m.inv_kx = m->inv_kx; key.m.inv_ky = m->inv_ky;
+	key.m.isx0 = m->isx0; key.m.isy0 = m->isy0; key.m.isx1 = m->isx1; key.m.isy1 = m->isy1;
+	key.x0 = x0; key.y0 = y0; key.x1 = x1; key.y1 = y1;
+	key.version = src->version;
+	ScaleCache* c = src->scache;
+	if (!c || memcmp(&c->key, &key, sizeof(key)))
+	{
+		/* first sight of this draw: remember it */
+		scache_free(src);
+		c = malloc(sizeof(ScaleCache));
+		if (!c) return false;
+		c->key = key;
+		c->built = false;
+		src->scache = c;
+		return false;
+	}
+	if (!c->built)
+	{
+		/* the second identical draw: keep the scaled pixels */
+		size_t bytes = (size_t)n * rows * 4;
+		if (scache_bytes + bytes > SCACHE_MAX) return false;
+		ScaleCache* b = calloc(1, sizeof(ScaleCache) + bytes);
+		if (!b) return false;
+		b->key = key;
+		Surface tmp;
+		memset(&tmp, 0, sizeof(tmp));
+		tmp.w = n; tmp.h = rows; tmp.px = b->px;
+		DrawMap mm = *m;
+		mm.op = OP_SOURCE_OVER; mm.ga = 256;   /* over transparent: the scaled pixels themselves */
+		if (!draw_axis_rows(&tmp, &mm, x0, y0, x1, y1, x0, y0)) { free(b); return false; }
+		b->built = true;
+		free(c);
+		src->scache = c = b;
+		scache_bytes += bytes;
+		scache_builds++;
+	}
+	else scache_hits++;
+	uint32_t ga = m->ga;
+	for (int y = 0; y < rows; y++)
+	{
+		uint32_t* d = s->px + (y0 + y) * s->w + x0;
+		const uint32_t* p = c->px + (size_t)y * n;
+		if (m->op == OP_LIGHTER) { if (ga >= 256) row_lighter(d, p, n); else row_lighter_alpha(d, p, n, ga); }
+		else if (ga >= 256) row_over(d, p, n);
+		else row_over_alpha(d, p, n, ga);
+	}
+	return true;
+}
+
 static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, double sh,
 	double dx, double dy, double dw, double dh)
 {
@@ -1379,19 +2004,12 @@ static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, do
 				if (xa - iox < isx0) xa = isx0 + iox;
 				if (xb - iox > isx1) xb = isx1 + iox;
 				if (op == OP_COPY && ga == 256) { if (xb > xa) memcpy(drow + xa, srow + xa - iox, (xb - xa) * 4); continue; }
-				if (op == OP_SOURCE_OVER && ga == 256)
-				{
-					for (int x = xa; x < xb; x++)
-					{
-						uint32_t p = srow[x - iox];
-						uint32_t a = p >> 24;
-						if (a == 255) drow[x] = p;
-						else if (a) drow[x] = blend(OP_SOURCE_OVER, p, drow[x]);
-					}
-					continue;
-				}
-				if (ga == 256 && op == OP_MULTIPLY) { for (int x = xa; x < xb; x++) drow[x] = blend(OP_MULTIPLY, srow[x - iox], drow[x]); continue; }
-				if (ga == 256 && op == OP_LIGHTER) { for (int x = xa; x < xb; x++) drow[x] = uqadd8(srow[x - iox], drow[x]); continue; }
+				if (xb <= xa) continue;
+				if (op == OP_SOURCE_OVER && ga == 256) { row_over(drow + xa, srow + xa - iox, xb - xa); continue; }
+				if (op == OP_SOURCE_OVER) { row_over_alpha(drow + xa, srow + xa - iox, xb - xa, ga); continue; }
+				if (ga == 256 && op == OP_MULTIPLY) { row_multiply(drow + xa, srow + xa - iox, xb - xa); continue; }
+				if (ga == 256 && op == OP_LIGHTER) { row_lighter(drow + xa, srow + xa - iox, xb - xa); continue; }
+				if (op == OP_LIGHTER) { row_lighter_alpha(drow + xa, srow + xa - iox, xb - xa, ga); continue; }
 				for (int x = xa; x < xb; x++) drow[x] = blend(op, scale_px(srow[x - iox], ga), drow[x]);
 			}
 			return;
@@ -1405,29 +2023,13 @@ static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, do
 	double ia = st->d / det, ib = -st->b / det, ic = -st->c / det, id = st->a / det;
 	double ie = (st->c * st->f - st->d * st->e) / det, iff = (st->b * st->e - st->a * st->f) / det;
 	bool smooth = st->smoothing && !(axis && fabs(fabs(scale_x) - 1) < 1e-9 && fabs(fabs(scale_y) - 1) < 1e-9);
-	double inv_kx = sw / dw, inv_ky = sh / dh;
-	for (int y = y0; y < y1; y++)
+	DrawMap m = { src, op, ga, smooth, ia, ib, ic, id, ie, iff, sx, sy, sw, sh, dx, dy, sw / dw, sh / dh, isx0, isy0, isx1, isy1 };
+	if (axis)
 	{
-		uint32_t* drow = s->px + y * s->w;
-		double py = y + 0.5;
-		for (int x = x0; x < x1; x++)
-		{
-			double px = x + 0.5;
-			double uxx = ia * px + ic * py + ie, uyy = ib * px + id * py + iff;   /* user space */
-			double u = sx + (uxx - dx) * inv_kx, v = sy + (uyy - dy) * inv_ky;      /* source space */
-			if (u < sx || v < sy || u >= sx + sw || v >= sy + sh) continue;
-			uint32_t p;
-			if (smooth) p = bilinear(src, u, v, isx0, isy0, isx1, isy1);
-			else
-			{
-				int iu = (int)u, iv = (int)v;
-				if (iu >= src->w) iu = src->w - 1;
-				if (iv >= src->h) iv = src->h - 1;
-				p = src->px[iv * src->w + iu];
-			}
-			drow[x] = blend(op, scale_px(p, ga), drow[x]);
-		}
+		if ((op == OP_SOURCE_OVER || op == OP_LIGHTER) && draw_scaled_cached(s, &m, x0, y0, x1, y1)) return;
+		if (draw_axis_rows(s, &m, x0, y0, x1, y1, 0, 0)) return;
 	}
+	draw_general_rows(s, &m, x0, y0, x1, y1);
 }
 
 /* --- text ---------------------------------------------------------------------------------- */
@@ -1639,9 +2241,10 @@ static JSValue js_ctx_fill_rect(JSContext* ctx, JSValueConst this_val, int argc,
 	CTX_OR_THROW;
 	u64 tr0 = svcGetSystemTick();
 	PROF(PROF_FILL_RECT, fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), &c->st.fill, false));
-	if (trace_left > 0)
+	bool slow = svcGetSystemTick() - tr0 > SLOW_TICKS && slow_logged < 60;
+	if (trace_left > 0 || slow)
 	{
-		trace_left--;
+		if (slow) slow_logged++; else trace_left--;
 		const Gradient* g = c->st.fill.type == PAINT_GRADIENT ? JS_GetOpaque(c->st.fill.obj, gradient_class) : NULL;
 		log_printf("fillRect %.0f,%.0f %.0fx%.0f paint %d%s op %d alpha %.2f transform %.2f %.2f %.2f %.2f: %.2f ms%s\n",
 			arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), c->st.fill.type,
@@ -1688,7 +2291,20 @@ static JSValue js_ctx_draw_image(JSContext* ctx, JSValueConst this_val, int argc
 	}
 	else if (argc >= 3) { dx = arg_num(ctx, argv[1]); dy = arg_num(ctx, argv[2]); }
 	else return JS_UNDEFINED;
+	u64 tr0 = svcGetSystemTick();
+	int pend = src->npending;
+	Surface* ds0 = ctx_surface(c);
+	int dpend = ds0 ? ds0->npending : 0;
 	PROF(PROF_DRAW_IMAGE, draw_image(c, src, sx, sy, sw, sh, dx, dy, dw, dh));
+	bool slow = svcGetSystemTick() - tr0 > SLOW_TICKS && slow_logged < 60;
+	if (trace_left > 0 || slow)
+	{
+		if (slow) slow_logged++; else trace_left--;
+		Surface* ds = ctx_surface(c);
+		log_printf("drawImage %dx%d (%d queued) %.0f,%.0f %.0fx%.0f -> %dx%d (%d queued) at %.0f,%.0f %.0fx%.0f op %d alpha %.2f transform %.2f %.2f %.2f %.2f %.1f %.1f: %.2f ms\n",
+			src->w, src->h, pend, sx, sy, sw, sh, ds ? ds->w : 0, ds ? ds->h : 0, dpend, dx, dy, dw, dh, c->st.op, c->st.alpha,
+			c->st.a, c->st.b, c->st.c, c->st.d, c->st.e, c->st.f, (double)(svcGetSystemTick() - tr0) / (SYSCLOCK_ARM11 / 1000.0));
+	}
 	return JS_UNDEFINED;
 }
 
@@ -1963,12 +2579,13 @@ static JSValue js_ctx_get_pixels_impl(JSContext* ctx, JSValueConst this_val, int
 	int x, y, w, h;
 	to_int(ctx, &x, argv[0]); to_int(ctx, &y, argv[1]); to_int(ctx, &w, argv[2]); to_int(ctx, &h, argv[3]);
 	if (w <= 0 || h <= 0) return JS_ThrowRangeError(ctx, "getImageData: empty rectangle");
-	uint8_t* out = calloc((size_t)w * h, 4);
+	uint8_t* out = alloc_retry((size_t)w * h * 4, true);
 	if (!out) return JS_ThrowOutOfMemory(ctx);
 	for (int yy = 0; yy < h; yy++)
 	{
 		int sy = y + yy;
 		if (!s || !s->px || sy < 0 || sy >= s->h) continue;
+		if (s->npending) surface_flush(s);
 		for (int xx = 0; xx < w; xx++)
 		{
 			int sx = x + xx;
@@ -2193,6 +2810,7 @@ static JSValue js_present(JSContext* ctx, JSValueConst this_val, int argc, JSVal
 
 static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
+	canvas_frame++;
 	Surface* s = source_surface(ctx, argv[0]);
 	if (!s || !surface_ensure(s)) return JS_UNDEFINED;
 	u16 fbw, fbh;
@@ -2201,31 +2819,60 @@ static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, 
 	double scale = fmin((double)W / s->w, (double)H / s->h);
 	int ow = (int)(s->w * scale), oh = (int)(s->h * scale);
 	int ox = (W - ow) / 2, oy = (H - oh) / 2;
-	memset(fb, 0, (size_t)W * H * 3);
+	if (ow > W) ow = W;
+	if (oh > H) oh = H;
+	/* black borders (only where the picture doesn't cover) */
+	if (ox > 0) memset(fb, 0, (size_t)ox * H * 3);
+	if (ox + ow < W) memset(fb + (size_t)(ox + ow) * H * 3, 0, (size_t)(W - ox - ow) * H * 3);
+	if (oy > 0 || oy + oh < H)
+		for (int x = ox; x < ox + ow; x++)
+		{
+			u8* col = fb + (size_t)x * H * 3;
+			memset(col, 0, (size_t)(H - (oy + oh)) * 3);       /* bottom rows (stored first) */
+			memset(col + (size_t)(H - oy) * 3, 0, (size_t)oy * 3);
+		}
+	/* each screen pixel is the average of its block of canvas pixels */
+	static int xs0[400], xs1[400], ys0[240], ys1[240];
+	static uint32_t recip[65];   /* ceil(2^24 / n): (sum * recip[n]) >> 24 == sum / n for sums up to 255 n */
+	if (!recip[1]) for (int n = 1; n <= 64; n++) recip[n] = ((1u << 24) + n - 1) / n;
 	for (int x = 0; x < ow; x++)
 	{
-		int sx0 = (int)(x / scale), sx1 = (int)((x + 1) / scale);
-		if (sx1 <= sx0) sx1 = sx0 + 1;
-		if (sx1 > s->w) sx1 = s->w;
-		u8* col = fb + (size_t)(ox + x) * H * 3;
-		for (int y = 0; y < oh; y++)
+		int a0 = (int)(x / scale), a1 = (int)((x + 1) / scale);
+		if (a1 <= a0) a1 = a0 + 1;
+		if (a1 > s->w) a1 = s->w;
+		if (a1 - a0 > 8) a1 = a0 + 8;
+		xs0[x] = a0; xs1[x] = a1;
+	}
+	for (int y = 0; y < oh; y++)
+	{
+		int a0 = (int)(y / scale), a1 = (int)((y + 1) / scale);
+		if (a1 <= a0) a1 = a0 + 1;
+		if (a1 > s->h) a1 = s->h;
+		if (a1 - a0 > 8) a1 = a0 + 8;
+		ys0[y] = a0; ys1[y] = a1;
+	}
+	for (int y = 0; y < oh; y++)
+	{
+		const int r0 = ys0[y], r1 = ys1[y];
+		u8* o = fb + (size_t)ox * H * 3 + (size_t)(H - 1 - (oy + y)) * 3;
+		for (int x = 0; x < ow; x++, o += H * 3)
 		{
-			int sy0 = (int)(y / scale), sy1 = (int)((y + 1) / scale);
-			if (sy1 <= sy0) sy1 = sy0 + 1;
-			if (sy1 > s->h) sy1 = s->h;
-			uint32_t r = 0, g = 0, b = 0, n = 0;
-			for (int yy = sy0; yy < sy1; yy++)
+			const int c0 = xs0[x], c1 = xs1[x];
+			uint32_t rb = 0, g = 0;   /* red and blue summed side by side (at most 64 * 255 each) */
+			for (int yy = r0; yy < r1; yy++)
 			{
 				const uint32_t* row = s->px + yy * s->w;
-				for (int xx = sx0; xx < sx1; xx++)
+				for (int xx = c0; xx < c1; xx++)
 				{
 					uint32_t p = row[xx];   /* premultiplied over black = the colour as shown */
-					r += p & 0xFF; g += (p >> 8) & 0xFF; b += (p >> 16) & 0xFF;
-					n++;
+					rb += p & 0x00FF00FF;
+					g += (p >> 8) & 0xFF;
 				}
 			}
-			u8* o = col + (H - 1 - (oy + y)) * 3;
-			o[0] = (u8)(b / n); o[1] = (u8)(g / n); o[2] = (u8)(r / n);
+			uint64_t m = recip[(r1 - r0) * (c1 - c0)];
+			o[0] = (u8)(((rb >> 16) * m) >> 24);
+			o[1] = (u8)((g * m) >> 24);
+			o[2] = (u8)(((rb & 0xFFFF) * m) >> 24);
 		}
 	}
 	gfxFlushBuffers();
@@ -2336,6 +2983,42 @@ static JSValue js_screenshot(JSContext* ctx, JSValueConst this_val, int argc, JS
 
 /* ------------------------------------------------------------------------------------------ */
 
+/* RT.canvasSlowReset(): log slow drawImage/fillRect calls again (the first 60 from now). */
+static JSValue js_canvas_slow_reset(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	slow_logged = 0;
+	return JS_UNDEFINED;
+}
+
+/* RT.canvasFrameReset(): forget this frame's drawing times (a frame that isn't reported). */
+static JSValue js_canvas_frame_reset(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	memset(prof_ticks, 0, sizeof(prof_ticks));
+	memset(prof_calls, 0, sizeof(prof_calls));
+	return JS_UNDEFINED;
+}
+
+/* RT.canvasPeriod(frames): drawing time per frame, by kind, since the last call: "drawImage 12.3 ms (40), ..." */
+static JSValue js_canvas_period(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	int frames = 1;
+	if (argc > 0) to_int(ctx, &frames, argv[0]);
+	if (frames < 1) frames = 1;
+	char buf[512];
+	size_t n = 0;
+	buf[0] = 0;
+	for (int i = 0; i < PROF_N; i++)
+	{
+		if (!period_calls[i]) continue;
+		double ms = (double)period_ticks[i] / (SYSCLOCK_ARM11 / 1000.0) / frames;
+		n += snprintf(buf + n, sizeof(buf) - n, "%s%s %.1f ms (%.0f)", n ? ", " : "", prof_names[i], ms, (double)period_calls[i] / frames);
+		if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+	}
+	memset(period_ticks, 0, sizeof(period_ticks));
+	memset(period_calls, 0, sizeof(period_calls));
+	return JS_NewString(ctx, buf);
+}
+
 static JSValue js_trace_canvas(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	to_int(ctx, &trace_left, argv[0]);
@@ -2357,6 +3040,9 @@ static JSValue js_canvas_times(JSContext* ctx, JSValueConst this_val, int argc, 
 		prof_ticks[i] = 0;
 		prof_calls[i] = 0;
 	}
+	if (fills_queued && n < sizeof(buf) - 64)
+		n += snprintf(buf + n, sizeof(buf) - n, "%sfills queued %u, %u of them hidden and skipped", n ? "; " : "", (unsigned)fills_queued, (unsigned)fills_dropped);
+	fills_queued = fills_dropped = 0;
 	return JS_NewString(ctx, buf);
 }
 
@@ -2369,6 +3055,13 @@ static JSValue js_surface_stats(JSContext* ctx, JSValueConst this_val, int argc,
 	for (Surface* it = surf_list; it; it = it->next) if (it->px) with_pixels++;
 	JS_SetPropertyStr(ctx, o, "drawn", JS_NewInt64(ctx, with_pixels));
 	JS_SetPropertyStr(ctx, o, "bytes", JS_NewInt64(ctx, (int64_t)surf_bytes));
+	JS_SetPropertyStr(ctx, o, "imagesDropped", JS_NewInt64(ctx, (int64_t)img_dropped));
+	JS_SetPropertyStr(ctx, o, "imagesDroppedBytes", JS_NewInt64(ctx, (int64_t)img_dropped_bytes));
+	JS_SetPropertyStr(ctx, o, "imagesRedecoded", JS_NewInt64(ctx, (int64_t)img_redecoded));
+	JS_SetPropertyStr(ctx, o, "imagesRedecodeMs", JS_NewInt64(ctx, (int64_t)img_redecode_ms));
+	JS_SetPropertyStr(ctx, o, "scaledCacheBytes", JS_NewInt64(ctx, (int64_t)scache_bytes));
+	JS_SetPropertyStr(ctx, o, "scaledCacheHits", JS_NewInt64(ctx, (int64_t)scache_hits));
+	JS_SetPropertyStr(ctx, o, "scaledCacheBuilds", JS_NewInt64(ctx, (int64_t)scache_builds));
 	/* sizes of the big ones, as "WxH" strings */
 	if (argc > 0)
 	{
@@ -2391,6 +3084,7 @@ static JSValue js_surface_stats(JSContext* ctx, JSValueConst this_val, int argc,
 void canvas_init(JSContext* ctx, JSValueConst rt_obj)
 {
 	JSRuntime* rt = JS_GetRuntime(ctx);
+	canvas_ctx = ctx;
 	JS_NewClassID(rt, &surface_class);
 	JS_NewClass(rt, surface_class, &surface_def);
 	JS_NewClassID(rt, &context_class);
@@ -2424,4 +3118,7 @@ void canvas_init(JSContext* ctx, JSValueConst rt_obj)
 	JS_SetPropertyStr(ctx, rt_obj, "surfaceStats", JS_NewCFunction(ctx, js_surface_stats, "surfaceStats", 0));
 	JS_SetPropertyStr(ctx, rt_obj, "canvasTimes", JS_NewCFunction(ctx, js_canvas_times, "canvasTimes", 0));
 	JS_SetPropertyStr(ctx, rt_obj, "traceCanvas", JS_NewCFunction(ctx, js_trace_canvas, "traceCanvas", 1));
+	JS_SetPropertyStr(ctx, rt_obj, "canvasSlowReset", JS_NewCFunction(ctx, js_canvas_slow_reset, "canvasSlowReset", 0));
+	JS_SetPropertyStr(ctx, rt_obj, "canvasFrameReset", JS_NewCFunction(ctx, js_canvas_frame_reset, "canvasFrameReset", 0));
+	JS_SetPropertyStr(ctx, rt_obj, "canvasPeriod", JS_NewCFunction(ctx, js_canvas_period, "canvasPeriod", 1));
 }

@@ -19,9 +19,127 @@ function mem(label) {
 console.log('QuickJS-ng ' + RT.version);
 RT.flush();
 if (RUN_CHECKS) runChecks();
+else if (RT.exists('sdmc:/rpgcia/rpgmv3ds/bench-js')) runChecks(true);   // engine speed only, for testing
+if (RT.exists('sdmc:/rpgcia/rpgmv3ds/bench-calls')) {   // one steady loop, for sampling the native code
+    (function () {
+        function Base() { this.x = 0; this.y = 0; }
+        Base.prototype.update = function () { this.x += 1; this.y = this.x & 7; };
+        var o = new Base(), t0 = RT.now(), n = 0;
+        console.log('bench-calls: start'); RT.flush();
+        while (RT.now() - t0 < 40000) { for (var i = 0; i < 10000; i++) o.update(); n += 10000; }
+        console.log('bench-calls: ' + n + ' calls in 40 s'); RT.flush();
+    })();
+}
+if (RT.exists('sdmc:/rpgcia/rpgmv3ds/bench-canvas')) benchCanvas();   // drawing speed, for testing
+loadAutoplay('sdmc:/rpgcia/rpgmv3ds/autoplay.txt');
+
+// ---- Drawing speed: ns per pixel for the kinds of drawing games do ---------------------------
+function benchCanvas() {
+    function canvas(w, h) { var c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+    var W = 816, H = 624, px = W * H;
+    var dst = canvas(W, H), d = dst.getContext('2d');
+    var opaque = canvas(W, H), o = opaque.getContext('2d');
+    o.fillStyle = '#336699'; o.fillRect(0, 0, W, H);
+    var half = canvas(W, H), hc = half.getContext('2d');
+    hc.fillStyle = 'rgba(200,100,50,0.5)'; hc.fillRect(0, 0, W, H);
+    var sparse = canvas(W, H), sc = sparse.getContext('2d');   // mostly transparent, like a window layer
+    sc.fillStyle = 'rgba(0,0,0,0.75)'; sc.fillRect(150, 30, 500, 540);
+    function run(name, fn) {
+        d.globalAlpha = 1; d.globalCompositeOperation = 'source-over';
+        d.fillStyle = '#000'; d.fillRect(0, 0, W, H);
+        dst._surface.width;   // (keep the fill queue honest: next draw flushes it)
+        var n = 4, t0 = RT.now();
+        for (var i = 0; i < n; i++) fn();
+        d.getImageData(0, 0, 1, 1);   // draws anything still queued
+        var ms = (RT.now() - t0) / n;
+        console.log('  ' + name + ': ' + ms.toFixed(1) + ' ms (' + (ms * 1e6 / px).toFixed(0) + ' ns/pixel)');
+        RT.flush();
+    }
+    console.log('Drawing speed, ' + W + 'x' + H + ':');
+    run('drawImage opaque', function () { d.drawImage(opaque, 0, 0); });
+    run('drawImage half-transparent', function () { d.drawImage(half, 0, 0); });
+    run('drawImage mostly transparent', function () { d.drawImage(sparse, 0, 0); });
+    run('drawImage opaque, globalAlpha 0.75', function () { d.globalAlpha = 0.75; d.drawImage(opaque, 0, 0); });
+    run('drawImage half, globalAlpha 0.75', function () { d.globalAlpha = 0.75; d.drawImage(half, 0, 0); });
+    run('drawImage opaque, multiply', function () { d.globalCompositeOperation = 'multiply'; d.drawImage(opaque, 0, 0); });
+    run('drawImage opaque, scaled 0.5', function () { d.drawImage(opaque, 0, 0, W / 2, H / 2); });
+    run('fillRect opaque', function () { d.fillStyle = '#123456'; d.fillRect(0, 0, W, H); d.getImageData(0, 0, 1, 1); });
+    run('fillRect half-transparent', function () { d.fillStyle = 'rgba(10,20,30,0.5)'; d.fillRect(0, 0, W, H); d.getImageData(0, 0, 1, 1); });
+    run('fillRect difference white', function () { d.globalCompositeOperation = 'difference'; d.fillStyle = '#fff'; d.fillRect(0, 0, W, H); d.getImageData(0, 0, 1, 1); });
+}
 RT.startGame();
 
-function runChecks() {
+// ---- Autoplay, for testing without hands on the buttons --------------------------------------
+// If autoplay.txt is on the SD card, its steps run in order, one per line:
+//   <scene> <wait> <buttons> [hold]   when <scene> is up (or * for any), wait <wait> frames, then hold
+//                                     <buttons> (A, B, X, Y, L, R, START, SELECT, UP, DOWN, LEFT, RIGHT,
+//                                     joined with +, or - for none) for [hold] frames (default 4)
+//   <scene> <wait> shot               the same, then save a screenshot
+//   <scene> <wait> trace <n>          log the next n fillRect/drawImage calls (RT.traceCanvas)
+//   <scene> <wait> profile <frames>   sample the JS for that many frames, then log where time went
+//   <scene> <wait> eval <file>        run a script from sdmc:/rpgcia/rpgmv3ds/ in the game (for measuring)
+//   # comment
+function loadAutoplay(path) {
+    if (!RT.exists(path)) return;
+    var BITS = { A: 1, B: 2, SELECT: 4, START: 8, RIGHT: 16, LEFT: 32, UP: 64, DOWN: 128, R: 256, L: 512, X: 1024, Y: 2048 };
+    var steps = [];
+    RT.readText(path).split(/\r?\n/).forEach(function (line, n) {
+        line = line.replace(/#.*/, '').trim();
+        if (!line) return;
+        var f = line.split(/\s+/);
+        var st = { scene: f[0], wait: +f[1] || 0, bits: 0, shot: f[2] === 'shot', hold: +f[3] || 4, line: n + 1 };
+        if (f[2] === 'trace' || f[2] === 'profile') { st.cmd = f[2]; st.arg = +f[3] || 100; }
+        if (f[2] === 'eval') { st.cmd = 'eval'; st.file = f[3]; }
+        else if (!st.shot && f[2] && f[2] !== '-')
+            f[2].toUpperCase().split('+').forEach(function (b) {
+                if (BITS[b] === undefined) console.log('autoplay line ' + (n + 1) + ': unknown button ' + b);
+                else st.bits |= BITS[b];
+            });
+        steps.push(st);
+    });
+    console.log('Autoplay: ' + steps.length + ' steps from ' + path);
+    var i = 0, phase = 0, count = 0;
+    RT.autoInput = function (frame) {
+        var st = steps[i];
+        if (!st) return 0;
+        if (phase === 0) {   // waiting for the scene
+            var sc = window.SceneManager && SceneManager._scene;
+            var name = sc && sc.constructor && sc.constructor.name;
+            if (st.scene !== '*' && name !== st.scene) return 0;
+            if (!SceneManager._sceneStarted) return 0;
+            phase = 1; count = 0;
+        }
+        if (phase === 1) {   // waiting
+            if (count++ < st.wait) return 0;
+            phase = 2; count = 0;
+            if (st.shot) { RT.shotWanted = true; console.log('autoplay ' + st.line + ': screenshot'); next(); return 0; }
+            if (st.cmd === 'trace') { RT.traceCanvas(st.arg); next(); return 0; }
+            if (st.cmd === 'eval') {
+                var code = RT.readText('sdmc:/rpgcia/rpgmv3ds/' + st.file);
+                if (code == null) console.log('autoplay ' + st.line + ': no file ' + st.file);
+                else { try { (0, eval)(code); } catch (e) { console.log('autoplay ' + st.line + ': ' + st.file + ' threw ' + e + '\n' + (e && e.stack || '')); } }
+                next(); return 0;
+            }
+            if (st.cmd === 'profile') {
+                RT.profile(true);
+                var stopAt = frame + st.arg;
+                var prev = RT.onFrame;
+                RT.onFrame = function (n) { if (prev) prev(n); if (n >= stopAt) { RT.profile(false); RT.onFrame = prev; } };
+                next(); return 0;
+            }
+            console.log('autoplay ' + st.line + ': ' + (st.bits ? 'press' : 'release') + ' (frame ' + frame + ')');
+        }
+        if (count++ < st.hold) return st.bits;
+        next();
+        return 0;
+    };
+    function next() {
+        i++; phase = 0;
+        if (i === steps.length) console.log('Autoplay finished');
+    }
+}
+
+function runChecks(speedOnly) {
 
 // ---- 1. Engine speed --------------------------------------------------------------------------
 // Small loops shaped like what MV does every frame: method calls through prototypes, plugin-style
@@ -92,6 +210,8 @@ bench('eval of small formulas (2k)', function () {
 });
 mem('after benchmarks');
 
+if (speedOnly) return;
+
 // ---- 2. The game's scripts: compile time ------------------------------------------------------
 var root = RT.gameRoot;
 if (!RT.exists(root + 'index.html')) {
@@ -155,4 +275,3 @@ if (!RT.exists(root + 'index.html')) {
 console.log('CHECKS DONE');
 RT.flush();
 }
-

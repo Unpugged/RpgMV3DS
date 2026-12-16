@@ -40,6 +40,7 @@ QJS_CFILES	:=	quickjs.c libregexp.c libunicode.c dtoa.c
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -mno-unaligned-access
 
 OPT		?=	-O2
+QJS_OPT		?=
 
 CFLAGS	:=	-g -Wall $(OPT) -mword-relocations \
 			-ffunction-sections \
@@ -51,7 +52,7 @@ CFLAGS	+=	-DRUNTIME_GIT=\"$(if $(RUNTIME_GIT),$(RUNTIME_GIT),unknown)\"
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc
 
 LIBS	:= -lcitro2d -lcitro3d -lctru -lm
 
@@ -156,7 +157,7 @@ $(OFILES_SOURCES) : $(HFILES)
 $(OUTPUT).elf	:	$(OFILES)
 
 # QuickJS is third-party code: build it without our warnings.
-$(QJS_OFILES)	:	CFLAGS += -w -DNDEBUG
+$(QJS_OFILES)	:	CFLAGS += -w -DNDEBUG $(QJS_OPT)
 
 %.bin.o	%_bin.h :	%.bin
 	@echo $(notdir $<)
