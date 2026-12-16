@@ -5,6 +5,12 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- **Fear & Hunger reaches its title screen and main menu** (New Game / Continue) in Azahar, after the
+  pre-title splash map. No sound yet.
+- GPU (linear) memory cut from 32 MB to 6 MB while drawing is on the CPU: 26 MB more for the game.
+- A watchdog logs the JS stack (and, in `watchdog.txt`, the native canvas operation) when one frame
+  runs longer than 5 seconds.
+- Screenshots: every 300 frames when testing from the SD card; L + R + SELECT saves one in a CIA.
 - The browser layer (`source/js/browser.js`): window, document and elements, canvas and image elements,
   XMLHttpRequest from the game folder, Blob and blob: URLs, timers, animation frames, localStorage saved
   to the SD card, CSS @font-face fonts, the 3DS buttons as keyboard keys, and the page's scripts run in

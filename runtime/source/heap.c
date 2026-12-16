@@ -34,7 +34,10 @@ u32 heap_linear_wanted;
 HeapRaise heap_raise;
 
 #define FULL_APP (124u * 1024 * 1024)
-#define BIG_LINEAR (32u * 1024 * 1024)  /* linear heap when the full 124 MB is ours */
+/* Linear (GPU) memory when the full 124 MB is ours. RpgMV3DS draws on the CPU for now, so the GPU
+ * memory only holds the screen buffers (~1 MB); everything else goes to the main heap. Raise this
+ * when drawing moves to the GPU. */
+#define BIG_LINEAR (6u * 1024 * 1024)
 
 /* On a New 3DS, Luma's process manager starts apps that ask for the 124 MB mode (memory type 6)
  * in that kernel layout, but when Home Menu launches them with its "Old 3DS app memory" flag it

@@ -4,7 +4,9 @@
 'use strict';
 
 var RUN_CHECKS = false;
-RT.screenshotEvery = 300;   // testing: save the game canvas to the SD card every 300 frames
+// Testing without a CIA (the game copied to the SD card): save the game canvas every 300 frames.
+// In a CIA, L + R + SELECT saves one on demand instead.
+if (RT.gameRoot.indexOf('sdmc:') === 0) RT.screenshotEvery = 300;
 
 function fmt(ms) { return ms.toFixed(1) + ' ms'; }
 function kb(n) { return Math.round(n / 1024) + ' KB'; }

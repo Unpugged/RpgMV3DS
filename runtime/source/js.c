@@ -3,6 +3,7 @@
 
 #include <3ds.h>
 #include <stdio.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +22,49 @@ extern char game_root[256], save_dir[256];   /* main.c */
 
 static JSRuntime* rt;
 static JSContext* ctx;
+
+/* Watchdog: when one frame runs long, say where. */
+volatile const char* native_op = "";       /* canvas.c sets this around slow native work */
+static volatile u64 frame_start;          /* ms, 0 outside a frame */
+static u64 last_stack_report;
+
+/* QuickJS calls this every so often while running JS: after 5 s in one frame, log the JS stack
+ * (every 5 s), without stopping anything. */
+static int interrupt_handler(JSContext* c, void* opaque)
+{
+	u64 now = osGetTime();
+	if (!frame_start || now - frame_start < 5000 || now - last_stack_report < 5000) return 0;
+	last_stack_report = now;
+	JSValue err = JS_NewError(ctx);
+	JSValue stack = JS_GetPropertyStr(ctx, err, "stack");
+	const char* st = JS_ToCString(ctx, stack);
+	log_printf("Watchdog: this frame has run %llu ms; JS is at:\n%s\n", (unsigned long long)(now - frame_start), st ? st : "?");
+	if (st) JS_FreeCString(ctx, st);
+	JS_FreeValue(ctx, stack);
+	JS_FreeValue(ctx, err);
+	log_flush();
+	return 0;
+}
+
+/* A thread that wakes every 5 s and, if a frame is stuck in native code, writes what it is doing
+ * to watchdog.txt (separate from log.txt, which the main thread owns). */
+static volatile bool watchdog_run;
+static Thread watchdog_thread;
+static void watchdog_main(void* arg)
+{
+	while (watchdog_run)
+	{
+		svcSleepThread(5000000000LL);
+		u64 fs = frame_start, now = osGetTime();
+		if (!fs || now - fs < 5000) continue;
+		FILE* f = fopen("sdmc:/rpgcia/rpgmv3ds/watchdog.txt", "a");
+		if (f)
+		{
+			fprintf(f, "frame running %llu ms, native: %s\n", (unsigned long long)(now - fs), native_op);
+			fclose(f);
+		}
+	}
+}
 
 /* Milliseconds since boot, with sub-millisecond precision (the ARM11 tick counter). */
 static double now_ms(void) { return (double)svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000.0); }
@@ -231,8 +275,16 @@ static JSValue js_rt_memory(JSContext* c, JSValueConst this_val, int argc, JSVal
 	JS_SetPropertyStr(c, res, "arrayElems", JS_NewInt64(c, mu.fast_array_elements));
 	JS_SetPropertyStr(c, res, "binarySize", JS_NewInt64(c, mu.binary_object_size));
 	JS_SetPropertyStr(c, res, "heapUsed", JS_NewInt64(c, (int64_t)heap_used()));
+	struct mallinfo mi = mallinfo();
+	JS_SetPropertyStr(c, res, "heapFree", JS_NewInt64(c, (int64_t)mi.fordblks));   /* gaps inside the heap */
 	JS_SetPropertyStr(c, res, "appFree", JS_NewInt64(c, (int64_t)osGetMemRegionFree(MEMREGION_APPLICATION)));
 	return res;
+}
+
+/* RT.linearFree(): KB of GPU (linear) memory left. */
+static JSValue js_rt_linear_free(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	return JS_NewInt64(c, (int64_t)(linearSpaceFree() / 1024));
 }
 
 static JSValue js_rt_gc(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -272,6 +324,7 @@ static void define_globals(void)
 	JS_SetPropertyStr(ctx, rto, "compile", JS_NewCFunction(ctx, js_rt_compile, "compile", 2));
 	JS_SetPropertyStr(ctx, rto, "memory", JS_NewCFunction(ctx, js_rt_memory, "memory", 0));
 	JS_SetPropertyStr(ctx, rto, "gc", JS_NewCFunction(ctx, js_rt_gc, "gc", 0));
+	JS_SetPropertyStr(ctx, rto, "linearFree", JS_NewCFunction(ctx, js_rt_linear_free, "linearFree", 0));
 	JS_SetPropertyStr(ctx, rto, "flush", JS_NewCFunction(ctx, js_rt_flush, "flush", 0));
 	JS_SetPropertyStr(ctx, rto, "readBinary", JS_NewCFunction(ctx, js_rt_read_binary, "readBinary", 1));
 	JS_SetPropertyStr(ctx, rto, "writeText", JS_NewCFunction(ctx, js_rt_write_text, "writeText", 2));
@@ -291,6 +344,7 @@ bool js_init(void)
 	if (!rt) return false;
 	/* main.c gives the main thread a 1 MB stack; leave room for the C code under the scripts. */
 	JS_SetMaxStackSize(rt, 768 * 1024);
+	JS_SetInterruptHandler(rt, interrupt_handler, NULL);
 	ctx = JS_NewContext(rt);
 	if (!ctx) { JS_FreeRuntime(rt); rt = NULL; return false; }
 	define_globals();
@@ -335,13 +389,18 @@ static void main_loop(void)
 		return;
 	}
 	int errors = 0;
+	watchdog_run = true;
+	remove("sdmc:/rpgcia/rpgmv3ds/watchdog.txt");
+	watchdog_thread = threadCreate(watchdog_main, NULL, 8 * 1024, 0x18, -2, false);
 	while (aptMainLoop())
 	{
 		hidScanInput();
 		u32 held = hidKeysHeld();
 		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) { log_printf("START + SELECT: quitting.\n"); break; }
 		JSValue arg = JS_NewInt64(ctx, held);
+		frame_start = osGetTime();
 		JSValue r = JS_Call(ctx, frame, global, 1, &arg);
+		frame_start = 0;
 		if (JS_IsException(r))
 		{
 			log_exception("the game loop");
@@ -353,6 +412,8 @@ static void main_loop(void)
 		gspWaitForVBlank();
 	}
 	log_flush();
+	watchdog_run = false;
+	if (watchdog_thread) { threadJoin(watchdog_thread, U64_MAX); threadFree(watchdog_thread); }
 	JS_FreeValue(ctx, frame);
 	JS_FreeValue(ctx, global);
 }

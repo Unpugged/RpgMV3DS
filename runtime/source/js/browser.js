@@ -957,6 +957,7 @@
         var m = RT.memory(), sf = RT.surfaceStats();
         console.log('memory: JS ' + Math.round(m.jsMalloc / 1024) + ' KB (' + m.jsObjects + ' objects), pictures ' +
             Math.round(sf.bytes / 1024) + ' KB in ' + sf.count + ', heap used ' + Math.round(m.heapUsed / 1024) +
+            ' KB (' + Math.round(m.heapFree / 1024) + ' KB of it free gaps), GPU memory free ' + RT.linearFree() +
             ' KB, app free ' + Math.round(m.appFree / 1024) + ' KB');
     }
     RT.logMemory = logMemory;
@@ -968,13 +969,14 @@
             m.funcCount + ': ' + k(m.funcSize) + ' + code ' + k(m.funcCode) + ' + line tables ' + k(m.pc2line) +
             ', arrays ' + m.arrays + ' (' + m.arrayElems + ' elements), binary ' + k(m.binarySize));
         var sf = RT.surfaceStats(200 * 1024);
-        console.log('pictures over 200 KB: ' + sf.big.join(' '));
+        console.log('pictures over 200 KB (' + label + '): ' + sf.big.join(' '));
+        RT.flush();
     }
     RT.logMemoryDetail = logMemoryDetail;
     var lowMemoryReported = false;
 
     // ---- the frame -----------------------------------------------------------------------------------
-    var frameNo = 0, lastShown = -1, shots = 0;
+    var frameNo = 0, lastShown = -1, shots = 0, comboHeld = false;
     RT.screenshotEvery = 0;            // boot.js may set this (frames between screenshots, for testing)
     RT.onFrame = null;
     global.__rtFrame = function (held) {
@@ -1012,7 +1014,10 @@
         if (screenCanvas && screenCanvas._surface) {
             var v = screenCanvas._surface.version;
             if (v !== lastShown) { lastShown = v; RT.present(screenCanvas); }
-            if (RT.screenshotEvery && frameNo % RT.screenshotEvery === 0 && shots < 20) {
+            var combo = (held & 0x304) === 0x304;   // L + R + SELECT
+            var wanted = combo && !comboHeld;
+            comboHeld = combo;
+            if ((wanted || (RT.screenshotEvery && frameNo % RT.screenshotEvery === 0)) && shots < 20) {
                 var path = 'sdmc:/rpgcia/rpgmv3ds/shot' + (++shots) + '.png';
                 if (RT.screenshot(screenCanvas, path)) console.log('screenshot ' + path + ' (frame ' + frameNo + ')');
             }

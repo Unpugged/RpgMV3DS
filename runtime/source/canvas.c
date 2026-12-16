@@ -20,6 +20,8 @@
 #include "canvas.h"
 #include "log.h"
 
+extern volatile const char* native_op;   /* js.c watchdog */
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
@@ -975,6 +977,7 @@ static void fill_polygons(Ctx* c, const Path* p, const Paint* paint);
 /* Fills a rectangle given in user space with the paint (or clears it). */
 static void fill_rect(Ctx* c, double x, double y, double w, double h, const Paint* paint, bool clear)
 {
+	native_op = "fillRect";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
 	if (!s || !s->px || w == 0 || h == 0) return;
@@ -1049,6 +1052,7 @@ static int cmp_float(const void* a, const void* b)
 
 static void fill_polygons(Ctx* c, const Path* p, const Paint* paint)
 {
+	native_op = "fill (path)";
 	Surface* s = ctx_surface(c);
 	if (!s || !s->px || p->n < 2) return;
 	State* st = &c->st;
@@ -1142,6 +1146,7 @@ static inline uint32_t bilinear(const Surface* src, double u, double v, int sx0,
 static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, double sh,
 	double dx, double dy, double dw, double dh)
 {
+	native_op = "drawImage";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
 	if (!s || !s->px || !src || !src->px || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
@@ -1298,6 +1303,7 @@ static double text_width(const FontSpec* fs, const char* str, size_t len)
 
 static void draw_text(Ctx* c, const char* str, size_t len, double x, double y, double max_width, bool stroke)
 {
+	native_op = "text";
 	Surface* s = ctx_surface(c);
 	State* st = &c->st;
 	if (!s || !s->px || st->font.font < 0 || !len) return;
