@@ -5,6 +5,13 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- Radial gradients without rotation draw row by row: only the span inside the circle is computed, by
+  walking a table of squared distances instead of a square root per pixel. Checked against the plain
+  per-pixel path on 26 million pixels: identical.
+- Solid fills store eight pixels per pass and 'lighter' fills add four. Fear & Hunger's light mask:
+  36 ms -> 24 ms per update in Azahar.
+- `RT.canvasTimes()` (time per kind of drawing, shown on slow frames) and `RT.traceCanvas(n)` (logs
+  the next n fillRect calls) for finding slow drawing.
 - Faster drawing: 'lighter' compositing in one ARM instruction per pixel, a fast 'multiply' for opaque
   pixels, gradients sampled from a premultiplied table in float. Fear & Hunger's light mask
   (TerraxLighting) went from 5.8 s to 1.1 s a frame in Azahar; the title comes up at 74 s instead of 183 s.

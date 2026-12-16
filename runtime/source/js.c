@@ -391,7 +391,7 @@ static void main_loop(void)
 	int errors = 0;
 	watchdog_run = true;
 	remove("sdmc:/rpgcia/rpgmv3ds/watchdog.txt");
-	watchdog_thread = threadCreate(watchdog_main, NULL, 8 * 1024, 0x18, -2, false);
+	watchdog_thread = threadCreate(watchdog_main, NULL, 32 * 1024, 0x18, -2, false);
 	while (aptMainLoop())
 	{
 		hidScanInput();

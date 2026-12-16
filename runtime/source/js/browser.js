@@ -1032,7 +1032,9 @@
         var t4 = RT.now();
         if (t4 - t0 > 1000)
             console.log('slow frame ' + frameNo + ': ' + Math.round(t4 - t0) + ' ms (loads ' + Math.round(tTasks) + ' ms for ' + ntasks +
-                ', timers ' + Math.round(t2 - t1) + ', game update+draw ' + Math.round(t3 - t2) + ', screen ' + Math.round(t4 - t3) + ')');
+                ', timers ' + Math.round(t2 - t1) + ', game update+draw ' + Math.round(t3 - t2) + ', screen ' + Math.round(t4 - t3) + ')' +
+                '; drawing: ' + RT.canvasTimes());
+        else RT.canvasTimes();
         // name the scene when it changes (progress in logs from the console)
         var sm = global.SceneManager, sc = sm && sm._scene;
         if (sc !== lastScene) {

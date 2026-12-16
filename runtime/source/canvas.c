@@ -22,6 +22,14 @@
 
 extern volatile const char* native_op;   /* js.c watchdog */
 
+/* Time spent in each kind of drawing, for the slow-frame log (RT.canvasTimes() reads and resets). */
+enum { PROF_FILL_RECT, PROF_CLEAR, PROF_DRAW_IMAGE, PROF_TEXT, PROF_FILL, PROF_STROKE, PROF_PIXELS, PROF_PRESENT, PROF_N };
+static const char* const prof_names[PROF_N] = { "fillRect", "clearRect", "drawImage", "text", "fill", "stroke", "pixels", "screen" };
+static u64 prof_ticks[PROF_N];
+static int trace_left;   /* RT.traceCanvas(n): log the next n fillRect calls */
+static u32 prof_calls[PROF_N];
+#define PROF(i, stmt) do { u64 prof_t0_ = svcGetSystemTick(); stmt; prof_ticks[i] += svcGetSystemTick() - prof_t0_; prof_calls[i]++; } while (0)
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
@@ -903,6 +911,7 @@ typedef struct
 	/* gradients: premultiplied colours with alpha applied, and the geometry in float */
 	uint32_t plut[256];
 	float gx0, gy0, gdx, gdy, ginv_len2, gr0, ginv_span, gx1, gy1;
+	float th2[256];   /* radial: squared distance where step k+1 starts (th2[255] = infinity) */
 } Sampler;
 
 static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext* ctx)
@@ -932,6 +941,16 @@ static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext
 		sm->gx1 = (float)g->x1; sm->gy1 = (float)g->y1; sm->gr0 = (float)g->r0;
 		double span = g->r1 - g->r0;
 		sm->ginv_span = span != 0 ? (float)(1.0 / span) : 0;
+		if (g->radial && span > 0)
+		{
+			/* step i = round(t * 255) = how many k satisfy d >= r0 + span * (k + 0.5) / 255 */
+			for (int k = 0; k < 255; k++)
+			{
+				double dk = g->r0 + span * (k + 0.5) / 255.0;
+				sm->th2[k] = dk > 0 ? (float)(dk * dk) : 0;
+			}
+			sm->th2[255] = INFINITY;
+		}
 	}
 	else
 	{
@@ -1016,6 +1035,89 @@ static bool path_new_sub(Path* p)
 static void fill_polygons(Ctx* c, const Path* p, const Paint* paint);
 
 /* Fills a rectangle given in user space with the paint (or clears it). */
+/* Fills n pixels with one colour, eight stores per pass. */
+static inline void fill32(uint32_t* p, int n, uint32_t c)
+{
+	while (n >= 8) { p[0] = c; p[1] = c; p[2] = c; p[3] = c; p[4] = c; p[5] = c; p[6] = c; p[7] = c; p += 8; n -= 8; }
+	while (n-- > 0) *p++ = c;
+}
+
+/* 'lighter' with one colour over n pixels. */
+static inline void add32(uint32_t* p, int n, uint32_t c)
+{
+	if (c == 0) return;
+	while (n >= 4)
+	{
+		uint32_t a = p[0], b = p[1], d = p[2], e = p[3];
+		p[0] = uqadd8(a, c); p[1] = uqadd8(b, c); p[2] = uqadd8(d, c); p[3] = uqadd8(e, c);
+		p += 4; n -= 4;
+	}
+	while (n-- > 0) { *p = uqadd8(*p, c); p++; }
+}
+
+static inline uint32_t apply_op(int op, uint32_t src, uint32_t dst)
+{
+	return op == OP_LIGHTER ? uqadd8(src, dst) : blend(op, src, dst);
+}
+
+/* A radial gradient under a transform without rotation (lights, glows): per row, only the span inside
+ * the outer circle needs a distance; the rest is the end colour. Same result as sample(). */
+static void fill_radial_rows(Surface* s, const Sampler* sm, int op, int x0, int y0, int x1, int y1)
+{
+	const float r1 = sm->gr0 + 1.0f / sm->ginv_span;   /* outer radius: t reaches 1 there */
+	const uint32_t outside = sm->plut[255];
+	for (int yy = y0; yy < y1; yy++)
+	{
+		uint32_t* row = s->px + yy * s->w;
+		float uy = sm->id * (yy + 0.5f) + sm->iff;
+		float dy = uy - sm->gy1, dy2 = dy * dy;
+		int xa = x1, xb = x1;   /* the span to sample: [xa, xb) */
+		if (dy2 < r1 * r1)
+		{
+			float hw = sqrtf(r1 * r1 - dy2);
+			/* device x where ux = gx1 -/+ hw (ux = ia * (x + 0.5) + ie), one pixel wider for rounding */
+			float xl = (sm->gx1 - hw - sm->ie) / sm->ia - 0.5f, xr = (sm->gx1 + hw - sm->ie) / sm->ia - 0.5f;
+			if (xl > xr) { float t = xl; xl = xr; xr = t; }
+			xa = (int)floorf(xl) - 1;
+			xb = (int)ceilf(xr) + 2;
+			if (xa < x0) xa = x0;
+			if (xb > x1) xb = x1;
+			if (xa > xb) xa = xb;
+		}
+		else xa = xb = x0;
+		if (op == OP_LIGHTER) { add32(row + x0, xa - x0, outside); add32(row + xb, x1 - xb, outside); }
+		else
+		{
+			for (int xx = x0; xx < xa; xx++) row[xx] = apply_op(op, outside, row[xx]);
+			for (int xx = xb; xx < x1; xx++) row[xx] = apply_op(op, outside, row[xx]);
+		}
+		if (xa >= xb) continue;
+		/* walk the step table instead of taking a square root per pixel */
+		float ux = sm->ia * (xa + 0.5f) + sm->ie;
+		float dx0 = ux - sm->gx1;
+		float t0 = (sqrtf(dx0 * dx0 + dy2) - sm->gr0) * sm->ginv_span;
+		int i = t0 <= 0 ? 0 : t0 >= 1 ? 255 : (int)(t0 * 255 + 0.5f);
+		const float* th2 = sm->th2;
+		const float step = sm->ia;
+		if (op == OP_LIGHTER)
+			for (int xx = xa; xx < xb; xx++, ux += step)
+			{
+				float dx = ux - sm->gx1, d2 = dx * dx + dy2;
+				while (d2 >= th2[i]) i++;
+				while (i > 0 && d2 < th2[i - 1]) i--;
+				row[xx] = uqadd8(sm->plut[i], row[xx]);
+			}
+		else
+			for (int xx = xa; xx < xb; xx++, ux += step)
+			{
+				float dx = ux - sm->gx1, d2 = dx * dx + dy2;
+				while (d2 >= th2[i]) i++;
+				while (i > 0 && d2 < th2[i - 1]) i--;
+				row[xx] = apply_op(op, sm->plut[i], row[xx]);
+			}
+	}
+}
+
 static void fill_rect(Ctx* c, double x, double y, double w, double h, const Paint* paint, bool clear)
 {
 	native_op = "fillRect";
@@ -1069,11 +1171,7 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 	int op = st->op;
 	if (sm.type == PAINT_COLOR && (op == OP_COPY || (op == OP_SOURCE_OVER && (sm.color >> 24) == 255)))
 	{
-		for (int yy = y0; yy < y1; yy++)
-		{
-			uint32_t* row = s->px + yy * s->w;
-			for (int xx = x0; xx < x1; xx++) row[xx] = sm.color;
-		}
+		for (int yy = y0; yy < y1; yy++) fill32(s->px + yy * s->w + x0, x1 - x0, sm.color);
 		return;
 	}
 	if (sm.type == PAINT_COLOR)
@@ -1083,9 +1181,14 @@ static void fill_rect(Ctx* c, double x, double y, double w, double h, const Pain
 		{
 			uint32_t* row = s->px + yy * s->w;
 			if (op == OP_SOURCE_OVER) for (int xx = x0; xx < x1; xx++) row[xx] = blend(OP_SOURCE_OVER, c0, row[xx]);
-			else if (op == OP_LIGHTER) for (int xx = x0; xx < x1; xx++) row[xx] = uqadd8(c0, row[xx]);
+			else if (op == OP_LIGHTER) add32(row + x0, x1 - x0, c0);
 			else for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, c0, row[xx]);
 		}
+		return;
+	}
+	if (sm.type == PAINT_GRADIENT && sm.g->radial && sm.ib == 0 && sm.ic == 0 && sm.ia != 0 && sm.ginv_span > 0)
+	{
+		fill_radial_rows(s, &sm, op, x0, y0, x1, y1);
 		return;
 	}
 	for (int yy = y0; yy < y1; yy++)
@@ -1534,14 +1637,25 @@ static JSValue js_ctx_reset_transform(JSContext* ctx, JSValueConst this_val, int
 static JSValue js_ctx_fill_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	CTX_OR_THROW;
-	fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), &c->st.fill, false);
+	u64 tr0 = svcGetSystemTick();
+	PROF(PROF_FILL_RECT, fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), &c->st.fill, false));
+	if (trace_left > 0)
+	{
+		trace_left--;
+		const Gradient* g = c->st.fill.type == PAINT_GRADIENT ? JS_GetOpaque(c->st.fill.obj, gradient_class) : NULL;
+		log_printf("fillRect %.0f,%.0f %.0fx%.0f paint %d%s op %d alpha %.2f transform %.2f %.2f %.2f %.2f: %.2f ms%s\n",
+			arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), c->st.fill.type,
+			g ? (g->radial ? " radial" : " linear") : "", c->st.op, c->st.alpha, c->st.a, c->st.b, c->st.c, c->st.d,
+			(double)(svcGetSystemTick() - tr0) / (SYSCLOCK_ARM11 / 1000.0), "");
+		if (g) log_printf("   gradient %.1f,%.1f r%.1f -> %.1f,%.1f r%.1f\n", g->x0, g->y0, g->r0, g->x1, g->y1, g->r1);
+	}
 	return JS_UNDEFINED;
 }
 
 static JSValue js_ctx_clear_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	CTX_OR_THROW;
-	fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), NULL, true);
+	PROF(PROF_CLEAR, fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), NULL, true));
 	return JS_UNDEFINED;
 }
 
@@ -1574,7 +1688,7 @@ static JSValue js_ctx_draw_image(JSContext* ctx, JSValueConst this_val, int argc
 	}
 	else if (argc >= 3) { dx = arg_num(ctx, argv[1]); dy = arg_num(ctx, argv[2]); }
 	else return JS_UNDEFINED;
-	draw_image(c, src, sx, sy, sw, sh, dx, dy, dw, dh);
+	PROF(PROF_DRAW_IMAGE, draw_image(c, src, sx, sy, sw, sh, dx, dy, dw, dh));
 	return JS_UNDEFINED;
 }
 
@@ -1585,7 +1699,7 @@ static JSValue text_common(JSContext* ctx, JSValueConst this_val, int argc, JSVa
 	const char* s = JS_ToCStringLen(ctx, &len, argv[0]);
 	if (!s) return JS_EXCEPTION;
 	double mw = argc > 3 && !JS_IsUndefined(argv[3]) ? arg_num(ctx, argv[3]) : 0;
-	draw_text(c, s, len, arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), mw, stroke);
+	PROF(PROF_TEXT, draw_text(c, s, len, arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), mw, stroke));
 	JS_FreeCString(ctx, s);
 	return JS_UNDEFINED;
 }
@@ -1728,7 +1842,7 @@ static JSValue js_ctx_bezier(JSContext* ctx, JSValueConst this_val, int argc, JS
 static JSValue js_ctx_fill(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	CTX_OR_THROW;
-	fill_polygons(c, &c->path, &c->st.fill);
+	PROF(PROF_FILL, fill_polygons(c, &c->path, &c->st.fill));
 	return JS_UNDEFINED;
 }
 
@@ -1760,7 +1874,7 @@ static JSValue js_ctx_stroke(JSContext* ctx, JSValueConst this_val, int argc, JS
 			path_push(&quads, p0.x - ex - nx, p0.y - ey - ny);
 		}
 	}
-	fill_polygons(c, &quads, &c->st.stroke);
+	PROF(PROF_STROKE, fill_polygons(c, &quads, &c->st.stroke));
 	free(quads.pts);
 	free(quads.starts);
 	return JS_UNDEFINED;
@@ -1834,7 +1948,15 @@ static JSValue js_ctx_create_pattern(JSContext* ctx, JSValueConst this_val, int 
 }
 
 /* ctx._getPixels(x, y, w, h): un-premultiplied RGBA as an ArrayBuffer (getImageData in browser.js). */
+static JSValue js_ctx_get_pixels_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_ctx_get_pixels(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	JSValue r;
+	PROF(PROF_PIXELS, r = js_ctx_get_pixels_impl(ctx, this_val, argc, argv));
+	return r;
+}
+
+static JSValue js_ctx_get_pixels_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	CTX_OR_THROW;
 	Surface* s = ctx_surface(c);
@@ -1867,7 +1989,15 @@ static JSValue js_ctx_get_pixels(JSContext* ctx, JSValueConst this_val, int argc
 }
 
 /* ctx._putPixels(uint8array, w, h, x, y[, dirtyX, dirtyY, dirtyW, dirtyH]) */
+static JSValue js_ctx_put_pixels_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_ctx_put_pixels(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	JSValue r;
+	PROF(PROF_PIXELS, r = js_ctx_put_pixels_impl(ctx, this_val, argc, argv));
+	return r;
+}
+
+static JSValue js_ctx_put_pixels_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	CTX_OR_THROW;
 	Surface* s = ctx_surface(c);
@@ -2053,7 +2183,15 @@ static const JSCFunctionListEntry context_proto_funcs[] = {
 
 /* Scales the surface to fit the 400x240 top screen (area averaging), centred, into the
  * framebuffer (BGR, stored in columns from the bottom). */
+static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_present(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	JSValue r;
+	PROF(PROF_PRESENT, r = js_present_impl(ctx, this_val, argc, argv));
+	return r;
+}
+
+static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
 	Surface* s = source_surface(ctx, argv[0]);
 	if (!s || !surface_ensure(s)) return JS_UNDEFINED;
@@ -2198,6 +2336,30 @@ static JSValue js_screenshot(JSContext* ctx, JSValueConst this_val, int argc, JS
 
 /* ------------------------------------------------------------------------------------------ */
 
+static JSValue js_trace_canvas(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	to_int(ctx, &trace_left, argv[0]);
+	return JS_UNDEFINED;
+}
+
+/* RT.canvasTimes(): "drawImage 812 ms (40), fillRect 3 ms (12), ..." since the last call, then resets. */
+static JSValue js_canvas_times(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	char buf[512];
+	size_t n = 0;
+	buf[0] = 0;
+	for (int i = 0; i < PROF_N; i++)
+	{
+		if (!prof_calls[i]) continue;
+		unsigned ms = (unsigned)(prof_ticks[i] / (SYSCLOCK_ARM11 / 1000));
+		n += snprintf(buf + n, sizeof(buf) - n, "%s%s %u ms (%u)", n ? ", " : "", prof_names[i], ms, (unsigned)prof_calls[i]);
+		if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+		prof_ticks[i] = 0;
+		prof_calls[i] = 0;
+	}
+	return JS_NewString(ctx, buf);
+}
+
 /* RT.surfaceStats(): { count, bytes } of all live canvases and pictures. */
 static JSValue js_surface_stats(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
@@ -2260,4 +2422,6 @@ void canvas_init(JSContext* ctx, JSValueConst rt_obj)
 	JS_SetPropertyStr(ctx, rt_obj, "present", JS_NewCFunction(ctx, js_present, "present", 1));
 	JS_SetPropertyStr(ctx, rt_obj, "screenshot", JS_NewCFunction(ctx, js_screenshot, "screenshot", 2));
 	JS_SetPropertyStr(ctx, rt_obj, "surfaceStats", JS_NewCFunction(ctx, js_surface_stats, "surfaceStats", 0));
+	JS_SetPropertyStr(ctx, rt_obj, "canvasTimes", JS_NewCFunction(ctx, js_canvas_times, "canvasTimes", 0));
+	JS_SetPropertyStr(ctx, rt_obj, "traceCanvas", JS_NewCFunction(ctx, js_trace_canvas, "traceCanvas", 1));
 }
