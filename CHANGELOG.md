@@ -5,6 +5,8 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- build.sh no longer marks a clean build "-dirty" because of a CRLF script (msys git doesn't read
+  Windows' line-ending setting).
 - Radial gradients without rotation draw row by row: only the span inside the circle is computed, by
   walking a table of squared distances instead of a square root per pixel. Checked against the plain
   per-pixel path on 26 million pixels: identical.

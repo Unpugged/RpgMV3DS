@@ -8,7 +8,7 @@ cd "$(dirname "$0")" || exit 1
 # Stamp the runtime with its git commit; main.c is touched so line 1 of the log is never stale.
 # (QuickJS's applied local patch doesn't count as dirty.)
 RUNTIME_GIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-git diff --quiet --ignore-submodules=dirty HEAD 2>/dev/null || RUNTIME_GIT="$RUNTIME_GIT-dirty"
+git -c core.autocrlf=true diff --quiet --ignore-submodules=dirty HEAD 2>/dev/null || RUNTIME_GIT="$RUNTIME_GIT-dirty"
 export RUNTIME_GIT
 touch source/main.c
 # Local QuickJS changes (third_party/PATCHES.md): apply them to a fresh checkout. The patch has LF
