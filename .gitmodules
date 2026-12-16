@@ -1,3 +1,4 @@
 [submodule "runtime/third_party/quickjs"]
 	path = runtime/third_party/quickjs
 	url = https://github.com/quickjs-ng/quickjs
+	ignore = dirty

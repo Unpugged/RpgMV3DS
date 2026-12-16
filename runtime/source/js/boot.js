@@ -1,7 +1,10 @@
-// RpgMV3DS boot script, linked into the runtime (milestone M1).
-// For now it measures: how fast QuickJS runs on the 3DS, how long the game's own scripts take to
-// compile, and how much memory the game's database takes once parsed. Nothing is drawn yet.
+// RpgMV3DS boot script, linked into the runtime. Runs after browser.js.
+// Starts the game. With RUN_CHECKS on, it first measures engine speed, compile times and the
+// database's memory (milestone M1).
 'use strict';
+
+var RUN_CHECKS = false;
+RT.screenshotEvery = 300;   // testing: save the game canvas to the SD card every 300 frames
 
 function fmt(ms) { return ms.toFixed(1) + ' ms'; }
 function kb(n) { return Math.round(n / 1024) + ' KB'; }
@@ -13,6 +16,10 @@ function mem(label) {
 
 console.log('QuickJS-ng ' + RT.version);
 RT.flush();
+if (RUN_CHECKS) runChecks();
+RT.startGame();
+
+function runChecks() {
 
 // ---- 1. Engine speed --------------------------------------------------------------------------
 // Small loops shaped like what MV does every frame: method calls through prototypes, plugin-style
@@ -143,5 +150,6 @@ if (!RT.exists(root + 'index.html')) {
     mem('after dropping it');
 }
 
-console.log('BOOT DONE');
+console.log('CHECKS DONE');
 RT.flush();
+}

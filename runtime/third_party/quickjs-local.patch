@@ -1,0 +1,123 @@
+diff --git a/quickjs.c b/quickjs.c
+index 8cbc85e..77a8074 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -560,6 +560,12 @@ enum {
+ struct JSContext {
+     JSGCObjectHeader header; /* must come first */
+     JSRuntime *rt;
++    /* RpgMV3DS: the last successful RegExp match, for the legacy RegExp.$1-$9, lastMatch etc.
++       that browsers keep and RPG Maker plugins read. pos holds start/end of the whole match and
++       of captures 1-9 (-1: didn't take part). */
++    JSValue regexp_legacy_input;
++    int regexp_legacy_count;
++    int regexp_legacy_pos[20];
+     struct list_head link;
+ 
+     uint16_t binary_object_count;
+@@ -2871,6 +2877,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+     ctx->iterator_ctor = JS_NULL;
+     ctx->iterator_ctor_getset = JS_NULL;
+     ctx->regexp_ctor = JS_NULL;
++    ctx->regexp_legacy_input = JS_UNDEFINED;
++    ctx->regexp_legacy_count = 0;
+     ctx->promise_ctor = JS_NULL;
+     ctx->error_ctor = JS_NULL;
+     ctx->error_back_trace = JS_UNDEFINED;
+@@ -2993,6 +3001,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
+     }
+ 
+     JS_MarkValue(rt, ctx->global_obj, mark_func);
++    JS_MarkValue(rt, ctx->regexp_legacy_input, mark_func);
+     JS_MarkValue(rt, ctx->global_var_obj, mark_func);
+ 
+     JS_MarkValue(rt, ctx->throw_type_error, mark_func);
+@@ -3075,6 +3084,8 @@ void JS_FreeContext(JSContext *ctx)
+     js_free_modules(ctx, JS_FREE_MODULE_ALL);
+ 
+     JS_FreeValue(ctx, ctx->global_obj);
++    JS_FreeValue(ctx, ctx->regexp_legacy_input);
++    ctx->regexp_legacy_input = JS_UNDEFINED;
+     JS_FreeValue(ctx, ctx->global_var_obj);
+ 
+     JS_FreeValue(ctx, ctx->throw_type_error);
+@@ -49888,6 +49899,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+             }
+         }
+         index = (capture[0] - str_buf) >> shift;
++        /* RpgMV3DS: remember the match for RegExp.$1 and friends */
++        JS_FreeValue(ctx, ctx->regexp_legacy_input);
++        ctx->regexp_legacy_input = js_dup(str_val);
++        ctx->regexp_legacy_count = capture_count < 10 ? capture_count : 10;
++        for (i = 0; i < ctx->regexp_legacy_count; i++) {
++            if (capture[2 * i] && capture[2 * i + 1]) {
++                ctx->regexp_legacy_pos[2 * i] = (capture[2 * i] - str_buf) >> shift;
++                ctx->regexp_legacy_pos[2 * i + 1] = (capture[2 * i + 1] - str_buf) >> shift;
++            } else {
++                ctx->regexp_legacy_pos[2 * i] = ctx->regexp_legacy_pos[2 * i + 1] = -1;
++            }
++        }
+         props[0].u.value = js_int32(capture_count); // length
+         props[1].u.value = js_int32(index);         // index
+         props[2].u.value = str_val;                 // input
+@@ -50851,9 +50874,60 @@ done:
+     return A;
+ }
+ 
++/* RpgMV3DS: legacy RegExp statics. magic 0 = lastMatch, 1-9 = $1-$9, 10 = input, 11 = leftContext,
++   12 = rightContext, 13 = lastParen. */
++static JSValue js_regexp_legacy_get(JSContext *ctx, JSValueConst this_val, int magic)
++{
++    JSString *p;
++    int n = ctx->regexp_legacy_count, start, end, i;
++    if (!JS_IsString(ctx->regexp_legacy_input))
++        return JS_AtomToString(ctx, JS_ATOM_empty_string);
++    p = JS_VALUE_GET_STRING(ctx->regexp_legacy_input);
++    switch (magic) {
++    case 10:
++        return js_dup(ctx->regexp_legacy_input);
++    case 11:
++        return js_sub_string(ctx, p, 0, ctx->regexp_legacy_pos[0]);
++    case 12:
++        return js_sub_string(ctx, p, ctx->regexp_legacy_pos[1], p->len);
++    case 13:
++        i = n - 1;
++        break;
++    default:
++        i = magic;
++        break;
++    }
++    if (i < 0 || i >= n)
++        return JS_AtomToString(ctx, JS_ATOM_empty_string);
++    start = ctx->regexp_legacy_pos[2 * i];
++    end = ctx->regexp_legacy_pos[2 * i + 1];
++    if (start < 0 || end < start)
++        return JS_AtomToString(ctx, JS_ATOM_empty_string);
++    return js_sub_string(ctx, p, start, end);
++}
++
+ static const JSCFunctionListEntry js_regexp_funcs[] = {
+     JS_CFUNC_DEF("escape", 1, js_regexp_escape ),
+     JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
++    JS_CGETSET_MAGIC_DEF("$1", js_regexp_legacy_get, NULL, 1 ),
++    JS_CGETSET_MAGIC_DEF("$2", js_regexp_legacy_get, NULL, 2 ),
++    JS_CGETSET_MAGIC_DEF("$3", js_regexp_legacy_get, NULL, 3 ),
++    JS_CGETSET_MAGIC_DEF("$4", js_regexp_legacy_get, NULL, 4 ),
++    JS_CGETSET_MAGIC_DEF("$5", js_regexp_legacy_get, NULL, 5 ),
++    JS_CGETSET_MAGIC_DEF("$6", js_regexp_legacy_get, NULL, 6 ),
++    JS_CGETSET_MAGIC_DEF("$7", js_regexp_legacy_get, NULL, 7 ),
++    JS_CGETSET_MAGIC_DEF("$8", js_regexp_legacy_get, NULL, 8 ),
++    JS_CGETSET_MAGIC_DEF("$9", js_regexp_legacy_get, NULL, 9 ),
++    JS_CGETSET_MAGIC_DEF("lastMatch", js_regexp_legacy_get, NULL, 0 ),
++    JS_CGETSET_MAGIC_DEF("$&", js_regexp_legacy_get, NULL, 0 ),
++    JS_CGETSET_MAGIC_DEF("input", js_regexp_legacy_get, NULL, 10 ),
++    JS_CGETSET_MAGIC_DEF("$_", js_regexp_legacy_get, NULL, 10 ),
++    JS_CGETSET_MAGIC_DEF("leftContext", js_regexp_legacy_get, NULL, 11 ),
++    JS_CGETSET_MAGIC_DEF("$`", js_regexp_legacy_get, NULL, 11 ),
++    JS_CGETSET_MAGIC_DEF("rightContext", js_regexp_legacy_get, NULL, 12 ),
++    JS_CGETSET_MAGIC_DEF("$'", js_regexp_legacy_get, NULL, 12 ),
++    JS_CGETSET_MAGIC_DEF("lastParen", js_regexp_legacy_get, NULL, 13 ),
++    JS_CGETSET_MAGIC_DEF("$+", js_regexp_legacy_get, NULL, 13 ),
+ };
+ 
+ static const JSCFunctionListEntry js_regexp_proto_funcs[] = {

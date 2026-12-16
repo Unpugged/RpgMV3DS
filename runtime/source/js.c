@@ -12,6 +12,10 @@
 #include "js.h"
 #include "log.h"
 #include "boot_js.h"
+#include "browser_js.h"
+#include "canvas.h"
+
+void lazyjson_init(JSContext* ctx, JSValueConst rt_obj);
 
 extern char game_root[256], save_dir[256];   /* main.c */
 
@@ -122,6 +126,51 @@ static JSValue js_rt_read_text(JSContext* c, JSValueConst this_val, int argc, JS
 	return str;
 }
 
+/* RT.readBinary(path): the file as an ArrayBuffer, or null. */
+static JSValue js_rt_read_binary(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	const char* path = JS_ToCString(c, argv[0]);
+	if (!path) return JS_EXCEPTION;
+	FILE* f = fopen(path, "rb");
+	JS_FreeCString(c, path);
+	if (!f) return JS_NULL;
+	fseek(f, 0, SEEK_END);
+	long size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t* buf = size > 0 ? malloc(size) : NULL;
+	if (size > 0 && !buf) { JS_RunGC(rt); buf = malloc(size); }
+	if (size > 0 && !buf) log_printf("Out of memory reading a %ld byte file\n", size);
+	size_t got = 0;
+	while (buf && got < (size_t)size)
+	{
+		size_t n = fread(buf + got, 1, (size_t)size - got, f);
+		if (n == 0) break;
+		got += n;
+	}
+	fclose(f);
+	if (size > 0 && (!buf || got != (size_t)size)) { free(buf); return JS_NULL; }
+	JSValue ab = JS_NewArrayBufferCopy(c, buf, got);
+	free(buf);
+	return ab;
+}
+
+/* RT.writeText(path, text): replaces the file; false if it can't be written. */
+static JSValue js_rt_write_text(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	const char* path = JS_ToCString(c, argv[0]);
+	size_t len;
+	const char* text = JS_ToCStringLen(c, &len, argv[1]);
+	bool ok = false;
+	if (path && text)
+	{
+		FILE* f = fopen(path, "wb");
+		if (f) { ok = fwrite(text, 1, len, f) == len; fclose(f); }
+	}
+	if (path) JS_FreeCString(c, path);
+	if (text) JS_FreeCString(c, text);
+	return JS_NewBool(c, ok);
+}
+
 /* RT.compile(path[, run]): compiles a script file, and runs it at global scope if run is true.
  * Returns { bytes, compileMs, runMs }. A syntax or run-time error is thrown to the caller. */
 static JSValue js_rt_compile(JSContext* c, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -169,6 +218,18 @@ static JSValue js_rt_memory(JSContext* c, JSValueConst this_val, int argc, JSVal
 	JS_SetPropertyStr(c, res, "jsMalloc", JS_NewInt64(c, mu.malloc_size));
 	JS_SetPropertyStr(c, res, "jsObjects", JS_NewInt64(c, mu.obj_count));
 	JS_SetPropertyStr(c, res, "jsStrings", JS_NewInt64(c, mu.str_size));
+	JS_SetPropertyStr(c, res, "strCount", JS_NewInt64(c, mu.str_count));
+	JS_SetPropertyStr(c, res, "objSize", JS_NewInt64(c, mu.obj_size));
+	JS_SetPropertyStr(c, res, "propSize", JS_NewInt64(c, mu.prop_size));
+	JS_SetPropertyStr(c, res, "shapeSize", JS_NewInt64(c, mu.shape_size));
+	JS_SetPropertyStr(c, res, "atomSize", JS_NewInt64(c, mu.atom_size));
+	JS_SetPropertyStr(c, res, "funcCount", JS_NewInt64(c, mu.js_func_count));
+	JS_SetPropertyStr(c, res, "funcSize", JS_NewInt64(c, mu.js_func_size));
+	JS_SetPropertyStr(c, res, "funcCode", JS_NewInt64(c, mu.js_func_code_size));
+	JS_SetPropertyStr(c, res, "pc2line", JS_NewInt64(c, mu.js_func_pc2line_size));
+	JS_SetPropertyStr(c, res, "arrays", JS_NewInt64(c, mu.array_count));
+	JS_SetPropertyStr(c, res, "arrayElems", JS_NewInt64(c, mu.fast_array_elements));
+	JS_SetPropertyStr(c, res, "binarySize", JS_NewInt64(c, mu.binary_object_size));
 	JS_SetPropertyStr(c, res, "heapUsed", JS_NewInt64(c, (int64_t)heap_used()));
 	JS_SetPropertyStr(c, res, "appFree", JS_NewInt64(c, (int64_t)osGetMemRegionFree(MEMREGION_APPLICATION)));
 	return res;
@@ -185,6 +246,12 @@ static JSValue js_rt_flush(JSContext* c, JSValueConst this_val, int argc, JSValu
 {
 	log_flush();
 	return JS_UNDEFINED;
+}
+
+/* Frees unreachable objects now (called when memory runs short). */
+void js_collect_garbage(void)
+{
+	if (rt) JS_RunGC(rt);
 }
 
 static void define_globals(void)
@@ -206,7 +273,11 @@ static void define_globals(void)
 	JS_SetPropertyStr(ctx, rto, "memory", JS_NewCFunction(ctx, js_rt_memory, "memory", 0));
 	JS_SetPropertyStr(ctx, rto, "gc", JS_NewCFunction(ctx, js_rt_gc, "gc", 0));
 	JS_SetPropertyStr(ctx, rto, "flush", JS_NewCFunction(ctx, js_rt_flush, "flush", 0));
+	JS_SetPropertyStr(ctx, rto, "readBinary", JS_NewCFunction(ctx, js_rt_read_binary, "readBinary", 1));
+	JS_SetPropertyStr(ctx, rto, "writeText", JS_NewCFunction(ctx, js_rt_write_text, "writeText", 2));
 	JS_SetPropertyStr(ctx, rto, "version", JS_NewString(ctx, JS_GetVersion()));
+	canvas_init(ctx, rto);
+	lazyjson_init(ctx, rto);
 	JS_SetPropertyStr(ctx, rto, "gameRoot", JS_NewString(ctx, game_root));
 	JS_SetPropertyStr(ctx, rto, "saveDir", JS_NewString(ctx, save_dir));
 	JS_SetPropertyStr(ctx, global, "RT", rto);
@@ -226,20 +297,71 @@ bool js_init(void)
 	return true;
 }
 
+static void run_jobs(void)
+{
+	JSContext* job_ctx;
+	int r;
+	while ((r = JS_ExecutePendingJob(rt, &job_ctx)) != 0)
+		if (r < 0) log_exception("a promise job");
+}
+
+/* Runs one of the scripts linked into the runtime. The data isn't NUL-terminated; JS_Eval needs it to be. */
+static bool run_linked(const char* name, const uint8_t* data, size_t size)
+{
+	char* src = malloc(size + 1);
+	if (!src) { log_printf("Out of memory loading %s\n", name); return false; }
+	memcpy(src, data, size);
+	src[size] = 0;
+	JSValue r = JS_Eval(ctx, src, size, name, JS_EVAL_TYPE_GLOBAL);
+	free(src);
+	bool ok = !JS_IsException(r);
+	if (!ok) log_exception(name);
+	JS_FreeValue(ctx, r);
+	run_jobs();
+	return ok;
+}
+
+/* The game loop: once per screen refresh, the browser layer's __rtFrame runs input, timers and
+ * animation frames, and shows the game canvas when it changed. START + SELECT quits. */
+static void main_loop(void)
+{
+	JSValue global = JS_GetGlobalObject(ctx);
+	JSValue frame = JS_GetPropertyStr(ctx, global, "__rtFrame");
+	if (!JS_IsFunction(ctx, frame))
+	{
+		log_printf("No game loop (__rtFrame): nothing to run.\n");
+		JS_FreeValue(ctx, frame);
+		JS_FreeValue(ctx, global);
+		return;
+	}
+	int errors = 0;
+	while (aptMainLoop())
+	{
+		hidScanInput();
+		u32 held = hidKeysHeld();
+		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) { log_printf("START + SELECT: quitting.\n"); break; }
+		JSValue arg = JS_NewInt64(ctx, held);
+		JSValue r = JS_Call(ctx, frame, global, 1, &arg);
+		if (JS_IsException(r))
+		{
+			log_exception("the game loop");
+			if (++errors >= 20) { log_printf("Too many errors in the game loop: stopping.\n"); break; }
+		}
+		JS_FreeValue(ctx, r);
+		run_jobs();
+		log_screen_update();
+		gspWaitForVBlank();
+	}
+	log_flush();
+	JS_FreeValue(ctx, frame);
+	JS_FreeValue(ctx, global);
+}
+
 void js_run_boot(void)
 {
-	/* The linked-in script isn't NUL-terminated; JS_Eval needs it to be. */
-	char* src = malloc(boot_js_size + 1);
-	if (!src) { log_printf("Out of memory loading boot.js\n"); return; }
-	memcpy(src, boot_js, boot_js_size);
-	src[boot_js_size] = 0;
-	JSValue r = JS_Eval(ctx, src, boot_js_size, "boot.js", JS_EVAL_TYPE_GLOBAL);
-	free(src);
-	if (JS_IsException(r)) log_exception("boot.js");
-	JS_FreeValue(ctx, r);
-	/* Promise jobs queued by the scripts. */
-	JSContext* job_ctx;
-	while (JS_ExecutePendingJob(rt, &job_ctx) > 0) {}
+	if (!run_linked("browser.js", browser_js, browser_js_size)) return;
+	if (!run_linked("boot.js", boot_js, boot_js_size)) return;
+	main_loop();
 }
 
 void js_exit(void)

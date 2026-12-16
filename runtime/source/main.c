@@ -18,6 +18,8 @@ u32 __stacksize__ = 1024 * 1024;
 
 /* Where the game is: romfs:/<GameRoot>/ (RpgPug stages an MV game's www folder there). */
 char game_root[256] = "romfs:/www/";
+/* A game copied here runs when the runtime has no packaged game (testing without a CIA). */
+#define DEV_GAME_ROOT "sdmc:/rpgcia/rpgmv3ds/dev/www/"
 /* Where saves go (sdmc:/...). */
 char save_dir[256];
 
@@ -113,10 +115,16 @@ int main(int argc, char** argv)
 		(unsigned long)(osGetMemRegionSize(MEMREGION_SYSTEM) / 1024),
 		(unsigned long)(osGetMemRegionSize(MEMREGION_BASE) / 1024));
 
-	if (R_FAILED(rc)) log_printf("No RomFS (0x%08lX): running without game data.\n", rc);
 	char root[200];
 	if (manifest_get("GameRoot", root, sizeof(root)))
 		snprintf(game_root, sizeof(game_root), "romfs:/%s/", root);
+	else
+	{
+		/* Development: without a packaged game, run the one copied to the SD card (Azahar's, in testing). */
+		FILE* dev = fopen(DEV_GAME_ROOT "index.html", "rb");
+		if (dev) { fclose(dev); snprintf(game_root, sizeof(game_root), "%s", DEV_GAME_ROOT); }
+		else if (R_FAILED(rc)) log_printf("No RomFS (0x%08lX): running without game data.\n", rc);
+	}
 	log_printf("Game: %s\n", game_root);
 
 	if (savepath_resolve(save_dir, sizeof(save_dir))) log_printf("Saves: %s\n", save_dir);

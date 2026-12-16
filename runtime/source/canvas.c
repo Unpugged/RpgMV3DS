@@ -1,0 +1,2191 @@
+/* The HTML canvas, natively: surfaces (pixel buffers) and a 2D drawing context with the parts of
+ * CanvasRenderingContext2D that MV's rpg_core.js and pixi.js's canvas renderer use.
+ *
+ * Pixels are premultiplied RGBA, one uint32 each, R in the lowest byte. Everything is drawn on the
+ * CPU for now. Paths are filled without anti-aliasing; clip() keeps only the path's bounding box.
+ *
+ * The JS side (browser.js) wraps surfaces in HTMLCanvasElement / HTMLImageElement objects that
+ * keep the native surface in their _surface property, and adds a few context methods in JS
+ * (getImageData / putImageData) on top of the native helpers here. */
+
+#include <3ds.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "quickjs.h"
+
+#include "canvas.h"
+#include "log.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
+#include "stb_image.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+
+/* JS_ToInt32 wants an int32_t, which is a long on this compiler. */
+static int to_int(JSContext* ctx, int* out, JSValueConst v)
+{
+	int32_t t = 0;
+	int r = JS_ToInt32(ctx, &t, v);
+	*out = (int)t;
+	return r;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Surfaces                                                                                    */
+
+static JSClassID surface_class, context_class, gradient_class, pattern_class;
+
+/* Pixel memory held by all surfaces, for the memory log. */
+static size_t surf_count, surf_bytes;
+static Surface* surf_list;
+
+static void surf_link(Surface* s)
+{
+	s->prev = NULL;
+	s->next = surf_list;
+	if (surf_list) surf_list->prev = s;
+	surf_list = s;
+	surf_count++;
+}
+
+static void surf_unlink(Surface* s)
+{
+	if (s->prev) ((Surface*)s->prev)->next = s->next; else surf_list = s->next;
+	if (s->next) ((Surface*)s->next)->prev = s->prev;
+	surf_count--;
+}
+
+/* malloc/calloc that, when memory is short, collects JS garbage (unreachable canvases may still
+ * hold pixels) and tries once more. */
+void js_collect_garbage(void);   /* js.c */
+static void* alloc_retry(size_t n, bool zero)
+{
+	void* p = zero ? calloc(n, 1) : malloc(n);
+	if (!p && n)
+	{
+		js_collect_garbage();
+		p = zero ? calloc(n, 1) : malloc(n);
+	}
+	return p;
+}
+
+static void surface_finalizer(JSRuntime* rt, JSValue val)
+{
+	Surface* s = JS_GetOpaque(val, surface_class);
+	if (!s) return;
+	surf_unlink(s);
+	surf_bytes -= (size_t)s->w * s->h * 4;
+	free(s->px);
+	free(s);
+}
+
+static JSClassDef surface_def = { "Surface", .finalizer = surface_finalizer };
+
+Surface* surface_get(JSValueConst v)
+{
+	Surface* s = JS_GetOpaque(v, surface_class);
+	return s;
+}
+
+static bool surface_alloc(Surface* s, int w, int h)
+{
+	if (w < 0) w = 0;
+	if (h < 0) h = 0;
+	if (w > 8192 || h > 8192) return false;
+	uint32_t* px = w && h ? alloc_retry((size_t)w * h * 4, true) : NULL;
+	if (w && h && !px) return false;
+	free(s->px);
+	surf_bytes -= (size_t)s->w * s->h * 4;
+	surf_bytes += (size_t)w * h * 4;
+	s->px = px;
+	s->w = w;
+	s->h = h;
+	s->version++;
+	return true;
+}
+
+static JSValue surface_new_value(JSContext* ctx, int w, int h, Surface** out)
+{
+	Surface* s = calloc(1, sizeof(Surface));
+	if (!s) return JS_ThrowOutOfMemory(ctx);
+	if (!surface_alloc(s, w, h)) { free(s); return JS_ThrowRangeError(ctx, "can't make a %dx%d canvas (out of memory?)", w, h); }
+	JSValue obj = JS_NewObjectClass(ctx, surface_class);
+	if (JS_IsException(obj)) { surf_bytes -= (size_t)w * h * 4; free(s->px); free(s); return obj; }
+	JS_SetOpaque(obj, s);
+	surf_link(s);
+	if (out) *out = s;
+	return obj;
+}
+
+/* RT.createSurface(w, h) */
+static JSValue js_create_surface(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	int w = 0, h = 0;
+	to_int(ctx, &w, argv[0]);
+	to_int(ctx, &h, argv[1]);
+	return surface_new_value(ctx, w, h, NULL);
+}
+
+/* surface.resize(w, h): new size, cleared (what setting canvas.width/height does). */
+static JSValue js_surface_resize(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Surface* s = JS_GetOpaque2(ctx, this_val, surface_class);
+	if (!s) return JS_EXCEPTION;
+	int w = 0, h = 0;
+	to_int(ctx, &w, argv[0]);
+	to_int(ctx, &h, argv[1]);
+	if (!surface_alloc(s, w, h)) return JS_ThrowRangeError(ctx, "can't make a %dx%d canvas (out of memory?)", w, h);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_surface_width(JSContext* ctx, JSValueConst this_val)
+{
+	Surface* s = JS_GetOpaque2(ctx, this_val, surface_class);
+	return s ? JS_NewInt32(ctx, s->w) : JS_EXCEPTION;
+}
+
+static JSValue js_surface_height(JSContext* ctx, JSValueConst this_val)
+{
+	Surface* s = JS_GetOpaque2(ctx, this_val, surface_class);
+	return s ? JS_NewInt32(ctx, s->h) : JS_EXCEPTION;
+}
+
+static JSValue js_surface_version(JSContext* ctx, JSValueConst this_val)
+{
+	Surface* s = JS_GetOpaque2(ctx, this_val, surface_class);
+	return s ? JS_NewInt32(ctx, (int32_t)s->version) : JS_EXCEPTION;
+}
+
+static const JSCFunctionListEntry surface_proto_funcs[] = {
+	JS_CFUNC_DEF("resize", 2, js_surface_resize),
+	JS_CGETSET_DEF("width", js_surface_width, NULL),
+	JS_CGETSET_DEF("height", js_surface_height, NULL),
+	JS_CGETSET_DEF("version", js_surface_version, NULL),
+};
+
+/* Premultiplies stb_image's RGBA in place. */
+static void premultiply(uint32_t* px, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+	{
+		uint32_t c = px[i];
+		uint32_t a = c >> 24;
+		if (a == 255) continue;
+		if (a == 0) { px[i] = 0; continue; }
+		uint32_t r = (c & 0xFF) * a / 255, g = ((c >> 8) & 0xFF) * a / 255, b = ((c >> 16) & 0xFF) * a / 255;
+		px[i] = r | g << 8 | b << 16 | a << 24;
+	}
+}
+
+/* RT.decodeImage(pathOrArrayBuffer): a Surface with the picture, or null (the reason is logged). */
+static JSValue js_decode_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	int w, h, n;
+	uint8_t* data = NULL;
+	if (JS_IsString(argv[0]))
+	{
+		const char* path = JS_ToCString(ctx, argv[0]);
+		if (!path) return JS_EXCEPTION;
+		data = stbi_load(path, &w, &h, &n, 4);
+		if (!data) { js_collect_garbage(); data = stbi_load(path, &w, &h, &n, 4); }
+		if (!data) log_printf("Can't decode image %s: %s\n", path, stbi_failure_reason());
+		JS_FreeCString(ctx, path);
+	}
+	else
+	{
+		size_t size;
+		uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
+		if (!buf) { JS_FreeValue(ctx, JS_GetException(ctx)); buf = JS_GetUint8Array(ctx, &size, argv[0]); }
+		if (!buf) return JS_ThrowTypeError(ctx, "decodeImage: expected a path or an ArrayBuffer");
+		data = stbi_load_from_memory(buf, (int)size, &w, &h, &n, 4);
+		if (!data) { js_collect_garbage(); buf = JS_GetArrayBuffer(ctx, &size, argv[0]); if (!buf) { JS_FreeValue(ctx, JS_GetException(ctx)); buf = JS_GetUint8Array(ctx, &size, argv[0]); }
+			if (buf) data = stbi_load_from_memory(buf, (int)size, &w, &h, &n, 4); }
+		if (!data) log_printf("Can't decode image from memory (%u bytes): %s\n", (unsigned)size, stbi_failure_reason());
+	}
+	if (!data) return JS_NULL;
+	Surface* s = calloc(1, sizeof(Surface));
+	if (!s) { stbi_image_free(data); return JS_ThrowOutOfMemory(ctx); }
+	s->w = w;
+	s->h = h;
+	s->px = (uint32_t*)data;   /* stb_image allocates with malloc, so free() works */
+	premultiply(s->px, (size_t)w * h);
+	JSValue obj = JS_NewObjectClass(ctx, surface_class);
+	if (JS_IsException(obj)) { free(s->px); free(s); return obj; }
+	JS_SetOpaque(obj, s);
+	surf_link(s);
+	surf_bytes += (size_t)w * h * 4;
+	return obj;
+}
+
+/* Finds the surface behind a canvas/image element (its _surface) or a Surface itself. */
+static Surface* source_surface(JSContext* ctx, JSValueConst v)
+{
+	Surface* s = JS_GetOpaque(v, surface_class);
+	if (s) return s;
+	if (!JS_IsObject(v)) return NULL;
+	JSValue inner = JS_GetPropertyStr(ctx, v, "_surface");
+	s = JS_GetOpaque(inner, surface_class);
+	JS_FreeValue(ctx, inner);
+	return s;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Colours                                                                                     */
+
+/* Non-premultiplied RGBA, R lowest. */
+typedef uint32_t Rgba;
+
+static const struct { const char* name; Rgba c; } named_colors[] = {
+	{ "black", 0xFF000000 }, { "white", 0xFFFFFFFF }, { "red", 0xFF0000FF }, { "green", 0xFF008000 },
+	{ "blue", 0xFFFF0000 }, { "yellow", 0xFF00FFFF }, { "cyan", 0xFFFFFF00 }, { "aqua", 0xFFFFFF00 },
+	{ "magenta", 0xFFFF00FF }, { "fuchsia", 0xFFFF00FF }, { "gray", 0xFF808080 }, { "grey", 0xFF808080 },
+	{ "silver", 0xFFC0C0C0 }, { "maroon", 0xFF000080 }, { "olive", 0xFF008080 }, { "lime", 0xFF00FF00 },
+	{ "teal", 0xFF808000 }, { "navy", 0xFF800000 }, { "purple", 0xFF800080 }, { "orange", 0xFF00A5FF },
+	{ "transparent", 0x00000000 },
+};
+
+static int clamp255(double v) { return v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5); }
+
+static int hexval(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static double hue2rgb(double p, double q, double t)
+{
+	if (t < 0) t += 1;
+	if (t > 1) t -= 1;
+	if (t < 1.0 / 6) return p + (q - p) * 6 * t;
+	if (t < 0.5) return q;
+	if (t < 2.0 / 3) return p + (q - p) * (2.0 / 3 - t) * 6;
+	return p;
+}
+
+/* CSS colour -> RGBA. False if it isn't one (the canvas then keeps its previous colour). */
+static bool parse_color(const char* s, Rgba* out)
+{
+	while (*s == ' ') s++;
+	if (*s == '#')
+	{
+		const char* h = s + 1;
+		size_t n = strlen(h);
+		while (n && h[n - 1] == ' ') n--;
+		int v[8];
+		for (size_t i = 0; i < n && i < 8; i++) if ((v[i] = hexval(h[i])) < 0) return false;
+		int r, g, b, a = 255;
+		if (n == 3 || n == 4) { r = v[0] * 17; g = v[1] * 17; b = v[2] * 17; if (n == 4) a = v[3] * 17; }
+		else if (n == 6 || n == 8) { r = v[0] * 16 + v[1]; g = v[2] * 16 + v[3]; b = v[4] * 16 + v[5]; if (n == 8) a = v[6] * 16 + v[7]; }
+		else return false;
+		*out = (Rgba)r | (Rgba)g << 8 | (Rgba)b << 16 | (Rgba)a << 24;
+		return true;
+	}
+	if (!strncasecmp(s, "rgb", 3) || !strncasecmp(s, "hsl", 3))
+	{
+		bool hsl = (s[0] | 32) == 'h';
+		const char* p = strchr(s, '(');
+		if (!p) return false;
+		p++;
+		double v[4] = { 0, 0, 0, 1 };
+		bool pct[4] = { false };
+		int n = 0;
+		while (n < 4)
+		{
+			char* end;
+			double d = strtod(p, &end);
+			if (end == p) break;
+			p = end;
+			while (*p == ' ') p++;
+			if (*p == '%') { pct[n] = true; p++; }
+			v[n++] = d;
+			while (*p == ' ' || *p == ',' || *p == '/') p++;
+		}
+		if (n < 3) return false;
+		double a = pct[3] ? v[3] / 100 : v[3];
+		int r, g, b;
+		if (hsl)
+		{
+			double hh = fmod(v[0], 360) / 360, ss = v[1] / 100, ll = v[2] / 100;
+			if (hh < 0) hh += 1;
+			double q = ll < 0.5 ? ll * (1 + ss) : ll + ss - ll * ss, pp = 2 * ll - q;
+			r = clamp255(hue2rgb(pp, q, hh + 1.0 / 3) * 255);
+			g = clamp255(hue2rgb(pp, q, hh) * 255);
+			b = clamp255(hue2rgb(pp, q, hh - 1.0 / 3) * 255);
+		}
+		else
+		{
+			r = clamp255(pct[0] ? v[0] * 2.55 : v[0]);
+			g = clamp255(pct[1] ? v[1] * 2.55 : v[1]);
+			b = clamp255(pct[2] ? v[2] * 2.55 : v[2]);
+		}
+		*out = (Rgba)r | (Rgba)g << 8 | (Rgba)b << 16 | (Rgba)clamp255(a * 255) << 24;
+		return true;
+	}
+	for (size_t i = 0; i < sizeof(named_colors) / sizeof(named_colors[0]); i++)
+		if (!strcasecmp(s, named_colors[i].name)) { *out = named_colors[i].c; return true; }
+	return false;
+}
+
+static inline uint32_t premul(Rgba c, int alpha /* 0..256 */)
+{
+	uint32_t a = ((c >> 24) * alpha) >> 8;
+	uint32_t r = (c & 0xFF) * a / 255, g = ((c >> 8) & 0xFF) * a / 255, b = ((c >> 16) & 0xFF) * a / 255;
+	return r | g << 8 | b << 16 | a << 24;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Gradients and patterns                                                                       */
+
+typedef struct
+{
+	bool radial;
+	double x0, y0, r0, x1, y1, r1;
+	int nstops;
+	double pos[16];
+	Rgba col[16];
+	bool lut_ok;
+	Rgba lut[256];
+} Gradient;
+
+static void gradient_finalizer(JSRuntime* rt, JSValue val) { free(JS_GetOpaque(val, gradient_class)); }
+static JSClassDef gradient_def = { "CanvasGradient", .finalizer = gradient_finalizer };
+
+static JSValue js_gradient_add_stop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Gradient* g = JS_GetOpaque2(ctx, this_val, gradient_class);
+	if (!g) return JS_EXCEPTION;
+	double pos;
+	if (JS_ToFloat64(ctx, &pos, argv[0])) return JS_EXCEPTION;
+	const char* cs = JS_ToCString(ctx, argv[1]);
+	if (!cs) return JS_EXCEPTION;
+	Rgba c = 0;
+	bool ok = parse_color(cs, &c);
+	JS_FreeCString(ctx, cs);
+	if (!ok || g->nstops >= 16) return JS_UNDEFINED;
+	if (pos < 0) pos = 0;
+	if (pos > 1) pos = 1;
+	/* keep sorted by position (stable for equal positions) */
+	int i = g->nstops++;
+	while (i > 0 && g->pos[i - 1] > pos) { g->pos[i] = g->pos[i - 1]; g->col[i] = g->col[i - 1]; i--; }
+	g->pos[i] = pos;
+	g->col[i] = c;
+	g->lut_ok = false;
+	return JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry gradient_proto_funcs[] = {
+	JS_CFUNC_DEF("addColorStop", 2, js_gradient_add_stop),
+};
+
+static void gradient_build_lut(Gradient* g)
+{
+	for (int i = 0; i < 256; i++)
+	{
+		double t = i / 255.0;
+		Rgba c = 0;
+		if (g->nstops == 0) c = 0;
+		else if (t <= g->pos[0]) c = g->col[0];
+		else if (t >= g->pos[g->nstops - 1]) c = g->col[g->nstops - 1];
+		else
+		{
+			int k = 1;
+			while (k < g->nstops && g->pos[k] < t) k++;
+			double span = g->pos[k] - g->pos[k - 1];
+			double f = span > 0 ? (t - g->pos[k - 1]) / span : 0;
+			Rgba a = g->col[k - 1], b = g->col[k];
+			c = 0;
+			for (int ch = 0; ch < 32; ch += 8)
+			{
+				double va = (a >> ch) & 0xFF, vb = (b >> ch) & 0xFF;
+				c |= (Rgba)clamp255(va + (vb - va) * f) << ch;
+			}
+		}
+		g->lut[i] = c;
+	}
+	g->lut_ok = true;
+}
+
+typedef struct
+{
+	JSValue surf_obj;   /* keeps the surface alive */
+	Surface* s;
+	bool rx, ry;
+} Pattern;
+
+static void pattern_finalizer(JSRuntime* rt, JSValue val)
+{
+	Pattern* p = JS_GetOpaque(val, pattern_class);
+	if (!p) return;
+	JS_FreeValueRT(rt, p->surf_obj);
+	free(p);
+}
+
+static void pattern_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark)
+{
+	Pattern* p = JS_GetOpaque(val, pattern_class);
+	if (p) JS_MarkValue(rt, p->surf_obj, mark);
+}
+
+static JSClassDef pattern_def = { "CanvasPattern", .finalizer = pattern_finalizer, .gc_mark = pattern_mark };
+
+/* ------------------------------------------------------------------------------------------ */
+/* Fonts                                                                                       */
+
+typedef struct
+{
+	char family[64];   /* lowercase */
+	uint8_t* data;
+	stbtt_fontinfo info;
+	int ascent, descent, gap;
+} Font;
+
+#define MAX_FONTS 16
+static Font fonts[MAX_FONTS];
+static int font_count;
+
+static void lower_copy(char* dst, size_t size, const char* src, size_t len)
+{
+	size_t i = 0;
+	for (; i < len && i + 1 < size; i++) dst[i] = (src[i] >= 'A' && src[i] <= 'Z') ? src[i] + 32 : src[i];
+	dst[i] = 0;
+}
+
+/* RT.registerFont(family, path): loads a TrueType/OpenType font for canvas text. */
+static JSValue js_register_font(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	const char* family = JS_ToCString(ctx, argv[0]);
+	const char* path = JS_ToCString(ctx, argv[1]);
+	bool ok = false;
+	if (family && path && font_count < MAX_FONTS)
+	{
+		FILE* f = fopen(path, "rb");
+		if (f)
+		{
+			fseek(f, 0, SEEK_END);
+			long size = ftell(f);
+			fseek(f, 0, SEEK_SET);
+			uint8_t* data = size > 0 ? malloc(size) : NULL;
+			if (data && fread(data, 1, size, f) == (size_t)size)
+			{
+				Font* ft = &fonts[font_count];
+				int off = stbtt_GetFontOffsetForIndex(data, 0);
+				if (off >= 0 && stbtt_InitFont(&ft->info, data, off))
+				{
+					lower_copy(ft->family, sizeof(ft->family), family, strlen(family));
+					ft->data = data;
+					stbtt_GetFontVMetrics(&ft->info, &ft->ascent, &ft->descent, &ft->gap);
+					font_count++;
+					ok = true;
+					log_printf("Font: \"%s\" from %s\n", family, path);
+				}
+			}
+			if (!ok) free(data);
+			fclose(f);
+		}
+		if (!ok) log_printf("Can't load font %s from %s\n", family, path);
+	}
+	if (family) JS_FreeCString(ctx, family);
+	if (path) JS_FreeCString(ctx, path);
+	return JS_NewBool(ctx, ok);
+}
+
+typedef struct
+{
+	int font;         /* index into fonts, -1 if none loaded */
+	float size;       /* px */
+	bool bold, italic;
+	char css[128];    /* as set, returned by the getter */
+} FontSpec;
+
+/* "[italic] [bold] 28px Family, Family2, sans-serif" -> FontSpec. False if it doesn't parse. */
+static bool parse_font(const char* css, FontSpec* out)
+{
+	FontSpec f = *out;
+	f.bold = f.italic = false;
+	const char* p = css;
+	double size = -1;
+	while (*p)
+	{
+		while (*p == ' ') p++;
+		const char* w = p;
+		while (*p && *p != ' ') p++;
+		size_t n = p - w;
+		if (!n) break;
+		if (n == 6 && !strncasecmp(w, "italic", 6)) { f.italic = true; continue; }
+		if (n == 7 && !strncasecmp(w, "oblique", 7)) { f.italic = true; continue; }
+		if (n == 4 && !strncasecmp(w, "bold", 4)) { f.bold = true; continue; }
+		if (n == 6 && !strncasecmp(w, "normal", 6)) continue;
+		if (n == 3 && !strncmp(w, "700", 3)) { f.bold = true; continue; }
+		char* end;
+		double d = strtod(w, &end);
+		if (end != w && end <= p)
+		{
+			if (!strncmp(end, "px", 2)) size = d;
+			else if (!strncmp(end, "pt", 2)) size = d * 4.0 / 3.0;
+			else if (!strncmp(end, "em", 2)) size = d * 16;
+			else if (end == p) continue;   /* a bare number: font weight */
+			else size = d;
+			/* "28px/1.2": skip a line height */
+			p = end;
+			while (*p && *p != ' ') p++;
+			break;
+		}
+	}
+	if (size <= 0) return false;
+	f.size = (float)size;
+	/* families, comma separated, maybe quoted: the first loaded one wins */
+	f.font = -1;
+	while (*p && f.font < 0)
+	{
+		while (*p == ' ' || *p == ',' || *p == '"' || *p == '\'') p++;
+		const char* w = p;
+		while (*p && *p != ',') p++;
+		const char* e = p;
+		while (e > w && (e[-1] == ' ' || e[-1] == '"' || e[-1] == '\'')) e--;
+		char fam[64];
+		lower_copy(fam, sizeof(fam), w, e - w);
+		for (int i = 0; i < font_count; i++)
+			if (!strcmp(fonts[i].family, fam)) { f.font = i; break; }
+	}
+	if (f.font < 0 && font_count > 0) f.font = 0;   /* sans-serif etc.: the game's font */
+	snprintf(f.css, sizeof(f.css), "%s", css);
+	*out = f;
+	return true;
+}
+
+/* Glyph coverage, cached. */
+typedef struct
+{
+	int font, cp;
+	uint16_t size_x, size_y;   /* 1/16 px */
+	uint8_t stroke;           /* outline radius in 1/4 px, 0 for the plain glyph */
+	bool bold, used;
+	int w, h, xoff, yoff;
+	uint8_t* cov;
+} Glyph;
+
+#define GLYPH_CACHE 512
+static Glyph glyphs[GLYPH_CACHE];
+
+static Glyph* glyph_get(int fi, int cp, float sx, float sy, float stroke, bool bold)
+{
+	uint16_t kx = (uint16_t)(sx * 16 + 0.5f), ky = (uint16_t)(sy * 16 + 0.5f);
+	uint8_t ks = (uint8_t)(stroke * 4 + 0.5f);
+	uint32_t hash = ((uint32_t)cp * 2654435761u) ^ (kx * 31u) ^ (ky * 131u) ^ (ks * 7919u) ^ (fi * 17u) ^ (bold ? 0x5bd1e995 : 0);
+	Glyph* g = &glyphs[hash % GLYPH_CACHE];
+	if (g->used && g->font == fi && g->cp == cp && g->size_x == kx && g->size_y == ky && g->stroke == ks && g->bold == bold)
+		return g;
+	free(g->cov);
+	memset(g, 0, sizeof(*g));
+	Font* f = &fonts[fi];
+	float scale_y = stbtt_ScaleForMappingEmToPixels(&f->info, ky / 16.0f);
+	float scale_x = scale_y * (kx / (float)ky);
+	int x0, y0, x1, y1;
+	stbtt_GetCodepointBitmapBox(&f->info, cp, scale_x, scale_y, &x0, &y0, &x1, &y1);
+	int pad = (ks + 3) / 4 + (bold ? 1 : 0);
+	int gw = x1 - x0, gh = y1 - y0;
+	int w = gw + pad * 2, h = gh + pad * 2;
+	g->used = true;
+	g->font = fi; g->cp = cp; g->size_x = kx; g->size_y = ky; g->stroke = ks; g->bold = bold;
+	g->xoff = x0 - pad;
+	g->yoff = y0 - pad;
+	g->w = w; g->h = h;
+	if (w <= 0 || h <= 0 || gw <= 0 || gh <= 0) { g->w = g->h = 0; return g; }
+	uint8_t* base = calloc((size_t)w * h, 1);
+	if (!base) { g->w = g->h = 0; return g; }
+	stbtt_MakeCodepointBitmap(&f->info, base + pad * w + pad, gw, gh, w, scale_x, scale_y, cp);
+	if (bold)
+	{
+		/* fake bold: spread one pixel to the right */
+		for (int y = 0; y < h; y++)
+			for (int x = w - 1; x > 0; x--)
+			{
+				int v = base[y * w + x] + base[y * w + x - 1];
+				base[y * w + x] = v > 255 ? 255 : v;
+			}
+	}
+	if (ks)
+	{
+		/* outline: the glyph spread by the stroke radius (max over a disc) */
+		float r = ks / 4.0f;
+		int ri = (int)ceilf(r);
+		uint8_t* out = calloc((size_t)w * h, 1);
+		if (!out) { free(base); g->w = g->h = 0; return g; }
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++)
+			{
+				int m = 0;
+				for (int dy = -ri; dy <= ri && m < 255; dy++)
+				{
+					int yy = y + dy;
+					if (yy < 0 || yy >= h) continue;
+					for (int dx = -ri; dx <= ri; dx++)
+					{
+						int xx = x + dx;
+						if (xx < 0 || xx >= w) continue;
+						float d = sqrtf((float)(dx * dx + dy * dy));
+						if (d > r + 0.5f) continue;
+						int v = base[yy * w + xx];
+						if (d > r - 0.5f) v = (int)(v * (r + 0.5f - d));
+						if (v > m) m = v;
+					}
+				}
+				out[y * w + x] = (uint8_t)m;
+			}
+		free(base);
+		base = out;
+	}
+	g->cov = base;
+	return g;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* The 2D context                                                                              */
+
+enum { PAINT_COLOR, PAINT_GRADIENT, PAINT_PATTERN };
+
+typedef struct
+{
+	int type;
+	Rgba color;
+	JSValue obj;       /* the gradient/pattern object, or the colour string as set */
+} Paint;
+
+enum
+{
+	OP_SOURCE_OVER, OP_COPY, OP_LIGHTER, OP_MULTIPLY, OP_SCREEN, OP_DEST_OUT, OP_DEST_IN, OP_SOURCE_ATOP,
+	OP_DEST_OVER, OP_SOURCE_IN, OP_SOURCE_OUT, OP_DEST_ATOP, OP_XOR, OP_DARKEN, OP_LIGHTEN, OP_DIFFERENCE,
+	OP_OVERLAY, OP_COUNT
+};
+static const char* const op_names[OP_COUNT] = {
+	"source-over", "copy", "lighter", "multiply", "screen", "destination-out", "destination-in", "source-atop",
+	"destination-over", "source-in", "source-out", "destination-atop", "xor", "darken", "lighten", "difference",
+	"overlay",
+};
+
+enum { ALIGN_START, ALIGN_LEFT, ALIGN_CENTER, ALIGN_RIGHT, ALIGN_END };
+static const char* const align_names[] = { "start", "left", "center", "right", "end" };
+enum { BASE_ALPHABETIC, BASE_TOP, BASE_HANGING, BASE_MIDDLE, BASE_IDEOGRAPHIC, BASE_BOTTOM };
+static const char* const baseline_names[] = { "alphabetic", "top", "hanging", "middle", "ideographic", "bottom" };
+
+typedef struct
+{
+	double a, b, c, d, e, f;
+	double alpha;
+	int op;
+	Paint fill, stroke;
+	double line_width;
+	FontSpec font;
+	int align, baseline;
+	bool smoothing;
+	int cx0, cy0, cx1, cy1;   /* clip rectangle, device pixels, exclusive end */
+} State;
+
+typedef struct { float x, y; } Pt;
+
+typedef struct
+{
+	Pt* pts;
+	int n, cap;
+	int* starts;       /* index where each subpath starts */
+	int nsub, subcap;
+	bool closed_last;
+} Path;
+
+#define MAX_SAVE 32
+
+typedef struct
+{
+	JSValue surf_obj;
+	State st;
+	State stack[MAX_SAVE];
+	int depth;
+	Path path;
+	JSContext* ctx;
+} Ctx;
+
+static void paint_free(JSRuntime* rt, Paint* p) { JS_FreeValueRT(rt, p->obj); p->obj = JS_UNDEFINED; }
+
+static void context_finalizer(JSRuntime* rt, JSValue val)
+{
+	Ctx* c = JS_GetOpaque(val, context_class);
+	if (!c) return;
+	JS_FreeValueRT(rt, c->surf_obj);
+	paint_free(rt, &c->st.fill);
+	paint_free(rt, &c->st.stroke);
+	for (int i = 0; i < c->depth; i++) { paint_free(rt, &c->stack[i].fill); paint_free(rt, &c->stack[i].stroke); }
+	free(c->path.pts);
+	free(c->path.starts);
+	free(c);
+}
+
+static void context_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark)
+{
+	Ctx* c = JS_GetOpaque(val, context_class);
+	if (!c) return;
+	JS_MarkValue(rt, c->surf_obj, mark);
+	JS_MarkValue(rt, c->st.fill.obj, mark);
+	JS_MarkValue(rt, c->st.stroke.obj, mark);
+	for (int i = 0; i < c->depth; i++) { JS_MarkValue(rt, c->stack[i].fill.obj, mark); JS_MarkValue(rt, c->stack[i].stroke.obj, mark); }
+}
+
+static JSClassDef context_def = { "CanvasRenderingContext2D", .finalizer = context_finalizer, .gc_mark = context_mark };
+
+static inline Ctx* ctx_get(JSContext* ctx, JSValueConst v) { return JS_GetOpaque2(ctx, v, context_class); }
+static inline Surface* ctx_surface(Ctx* c) { return JS_GetOpaque(c->surf_obj, surface_class); }
+
+static void state_reset(State* s, Surface* surf)
+{
+	s->a = 1; s->b = 0; s->c = 0; s->d = 1; s->e = 0; s->f = 0;
+	s->alpha = 1;
+	s->op = OP_SOURCE_OVER;
+	s->fill.type = PAINT_COLOR; s->fill.color = 0xFF000000; s->fill.obj = JS_UNDEFINED;
+	s->stroke.type = PAINT_COLOR; s->stroke.color = 0xFF000000; s->stroke.obj = JS_UNDEFINED;
+	s->line_width = 1;
+	memset(&s->font, 0, sizeof(s->font));
+	s->font.font = font_count ? 0 : -1;
+	s->font.size = 10;
+	strcpy(s->font.css, "10px sans-serif");
+	s->align = ALIGN_START;
+	s->baseline = BASE_ALPHABETIC;
+	s->smoothing = true;
+	s->cx0 = 0; s->cy0 = 0; s->cx1 = 1 << 20; s->cy1 = 1 << 20;
+}
+
+/* surface.getContext2d(): the context for this surface (browser.js caches one per canvas). */
+static JSValue js_surface_context(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Surface* s = JS_GetOpaque2(ctx, this_val, surface_class);
+	if (!s) return JS_EXCEPTION;
+	Ctx* c = calloc(1, sizeof(Ctx));
+	if (!c) return JS_ThrowOutOfMemory(ctx);
+	c->surf_obj = JS_DupValue(ctx, this_val);
+	c->ctx = ctx;
+	state_reset(&c->st, s);
+	JSValue obj = JS_NewObjectClass(ctx, context_class);
+	if (JS_IsException(obj)) { JS_FreeValue(ctx, c->surf_obj); free(c); return obj; }
+	JS_SetOpaque(obj, c);
+	return obj;
+}
+
+/* --- pixel compositing ------------------------------------------------------------------- */
+
+static inline uint32_t div255(uint32_t x) { return (x + 1 + (x >> 8)) >> 8; }
+
+/* Composites premultiplied src over dst with the given operation. */
+static inline uint32_t blend(int op, uint32_t s, uint32_t d)
+{
+	uint32_t sa = s >> 24, da = d >> 24;
+	switch (op)
+	{
+	case OP_SOURCE_OVER:
+	{
+		if (sa == 255) return s;
+		if (sa == 0) return d;
+		uint32_t inv = 255 - sa;
+		uint32_t rb = (d & 0x00FF00FF) * inv, ag = ((d >> 8) & 0x00FF00FF) * inv;
+		rb = ((rb + 0x00800080 + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
+		ag = ((ag + 0x00800080 + ((ag >> 8) & 0x00FF00FF))) & 0xFF00FF00;
+		return s + (rb | ag);
+	}
+	case OP_COPY: return s;
+	default: break;
+	}
+	uint32_t out = 0;
+	for (int sh = 0; sh < 32; sh += 8)
+	{
+		uint32_t sc = (s >> sh) & 0xFF, dc = (d >> sh) & 0xFF, v;
+		bool is_a = sh == 24;
+		switch (op)
+		{
+		case OP_LIGHTER: v = sc + dc; if (v > 255) v = 255; break;
+		case OP_MULTIPLY: v = is_a ? sa + da - div255(sa * da) : div255(sc * dc) + div255(sc * (255 - da)) + div255(dc * (255 - sa)); break;
+		case OP_SCREEN: v = sc + dc - div255(sc * dc); break;
+		case OP_DEST_OUT: v = div255(dc * (255 - sa)); break;
+		case OP_DEST_IN: v = div255(dc * sa); break;
+		case OP_SOURCE_ATOP: v = is_a ? da : div255(sc * da) + div255(dc * (255 - sa)); break;
+		case OP_DEST_OVER: v = dc + div255(sc * (255 - da)); break;
+		case OP_SOURCE_IN: v = div255(sc * da); break;
+		case OP_SOURCE_OUT: v = div255(sc * (255 - da)); break;
+		case OP_DEST_ATOP: v = is_a ? sa : div255(dc * sa) + div255(sc * (255 - da)); break;
+		case OP_XOR: v = div255(sc * (255 - da)) + div255(dc * (255 - sa)); break;
+		case OP_DARKEN: case OP_LIGHTEN:
+		{
+			if (is_a) { v = sa + da - div255(sa * da); break; }
+			uint32_t x = div255(sc * da), y = div255(dc * sa);
+			uint32_t m = (op == OP_DARKEN) ? (x < y ? x : y) : (x > y ? x : y);
+			v = m + div255(sc * (255 - da)) + div255(dc * (255 - sa));
+			break;
+		}
+		case OP_DIFFERENCE:
+		{
+			if (is_a) { v = sa + da - div255(sa * da); break; }
+			uint32_t x = div255(sc * da), y = div255(dc * sa);
+			v = sc + dc - 2 * (x < y ? x : y);
+			break;
+		}
+		default: /* overlay and anything unknown: source-over */
+			v = sc + div255(dc * (255 - sa));
+			break;
+		}
+		if (v > 255) v = 255;
+		out |= v << sh;
+	}
+	return out;
+}
+
+/* Scales a premultiplied pixel by k/256. */
+static inline uint32_t scale_px(uint32_t p, uint32_t k)
+{
+	if (k >= 256) return p;
+	uint32_t rb = ((p & 0x00FF00FF) * k >> 8) & 0x00FF00FF;
+	uint32_t ag = (((p >> 8) & 0x00FF00FF) * k) & 0xFF00FF00;
+	return rb | ag;
+}
+
+/* --- paint sampling ------------------------------------------------------------------------ */
+
+typedef struct
+{
+	int type;
+	uint32_t color;        /* premultiplied, alpha applied */
+	Gradient* g;
+	Pattern* pat;
+	uint32_t alpha;        /* 0..256, for gradients and patterns */
+	/* inverse transform: device -> user space */
+	double ia, ib, ic, id, ie, iff;
+} Sampler;
+
+static void sampler_init(Sampler* sm, const State* st, const Paint* p, JSContext* ctx)
+{
+	uint32_t ga = (uint32_t)(st->alpha * 256 + 0.5);
+	if (ga > 256) ga = 256;
+	sm->type = p->type;
+	sm->alpha = ga;
+	sm->g = NULL;
+	sm->pat = NULL;
+	if (p->type == PAINT_COLOR) { sm->color = premul(p->color, (int)ga); return; }
+	double det = st->a * st->d - st->b * st->c;
+	if (fabs(det) < 1e-12) det = 1e-12;
+	sm->ia = st->d / det; sm->ib = -st->b / det; sm->ic = -st->c / det; sm->id = st->a / det;
+	sm->ie = (st->c * st->f - st->d * st->e) / det;
+	sm->iff = (st->b * st->e - st->a * st->f) / det;
+	if (p->type == PAINT_GRADIENT)
+	{
+		sm->g = JS_GetOpaque(p->obj, gradient_class);
+		if (sm->g && !sm->g->lut_ok) gradient_build_lut(sm->g);
+		if (!sm->g) { sm->type = PAINT_COLOR; sm->color = 0; }
+	}
+	else
+	{
+		sm->pat = JS_GetOpaque(p->obj, pattern_class);
+		if (!sm->pat || !JS_GetOpaque(sm->pat->surf_obj, surface_class)) { sm->type = PAINT_COLOR; sm->color = 0; }
+	}
+}
+
+/* The paint's premultiplied colour at device pixel (x, y). */
+static inline uint32_t sample(const Sampler* sm, int x, int y)
+{
+	if (sm->type == PAINT_COLOR) return sm->color;
+	double px = x + 0.5, py = y + 0.5;
+	double ux = sm->ia * px + sm->ic * py + sm->ie, uy = sm->ib * px + sm->id * py + sm->iff;
+	if (sm->type == PAINT_GRADIENT)
+	{
+		const Gradient* g = sm->g;
+		double t;
+		if (!g->radial)
+		{
+			double dx = g->x1 - g->x0, dy = g->y1 - g->y0, len2 = dx * dx + dy * dy;
+			t = len2 > 0 ? ((ux - g->x0) * dx + (uy - g->y0) * dy) / len2 : 0;
+		}
+		else
+		{
+			/* concentric approximation: distance from the end circle's centre */
+			double dist = sqrt((ux - g->x1) * (ux - g->x1) + (uy - g->y1) * (uy - g->y1));
+			double span = g->r1 - g->r0;
+			t = span != 0 ? (dist - g->r0) / span : 1;
+		}
+		int i = t <= 0 ? 0 : t >= 1 ? 255 : (int)(t * 255 + 0.5);
+		return premul(g->lut[i], (int)sm->alpha);
+	}
+	const Surface* s = JS_GetOpaque(sm->pat->surf_obj, surface_class);
+	if (!s || !s->w || !s->h) return 0;
+	int sx = (int)floor(ux), sy = (int)floor(uy);
+	if (sm->pat->rx) { sx %= s->w; if (sx < 0) sx += s->w; } else if (sx < 0 || sx >= s->w) return 0;
+	if (sm->pat->ry) { sy %= s->h; if (sy < 0) sy += s->h; } else if (sy < 0 || sy >= s->h) return 0;
+	return scale_px(s->px[sy * s->w + sx], sm->alpha);
+}
+
+/* --- rectangles ---------------------------------------------------------------------------- */
+
+static bool is_axis_aligned(const State* st) { return fabs(st->b) < 1e-9 && fabs(st->c) < 1e-9; }
+
+/* Device-space clip intersected with the surface. */
+static void clip_box(const State* st, const Surface* s, int* x0, int* y0, int* x1, int* y1)
+{
+	*x0 = st->cx0 > 0 ? st->cx0 : 0;
+	*y0 = st->cy0 > 0 ? st->cy0 : 0;
+	*x1 = st->cx1 < s->w ? st->cx1 : s->w;
+	*y1 = st->cy1 < s->h ? st->cy1 : s->h;
+}
+
+static void path_reset(Path* p) { p->n = 0; p->nsub = 0; }
+
+static bool path_push(Path* p, float x, float y)
+{
+	if (p->n == p->cap)
+	{
+		int cap = p->cap ? p->cap * 2 : 64;
+		Pt* np = realloc(p->pts, cap * sizeof(Pt));
+		if (!np) return false;
+		p->pts = np;
+		p->cap = cap;
+	}
+	p->pts[p->n].x = x;
+	p->pts[p->n].y = y;
+	p->n++;
+	return true;
+}
+
+static bool path_new_sub(Path* p)
+{
+	if (p->nsub == p->subcap)
+	{
+		int cap = p->subcap ? p->subcap * 2 : 8;
+		int* ns = realloc(p->starts, cap * sizeof(int));
+		if (!ns) return false;
+		p->starts = ns;
+		p->subcap = cap;
+	}
+	p->starts[p->nsub++] = p->n;
+	return true;
+}
+
+static void fill_polygons(Ctx* c, const Path* p, const Paint* paint);
+
+/* Fills a rectangle given in user space with the paint (or clears it). */
+static void fill_rect(Ctx* c, double x, double y, double w, double h, const Paint* paint, bool clear)
+{
+	Surface* s = ctx_surface(c);
+	State* st = &c->st;
+	if (!s || !s->px || w == 0 || h == 0) return;
+	if (w < 0) { x += w; w = -w; }
+	if (h < 0) { y += h; h = -h; }
+	if (!is_axis_aligned(st))
+	{
+		Path tmp = { 0 };
+		double xs[4] = { x, x + w, x + w, x }, ys[4] = { y, y, y + h, y + h };
+		path_new_sub(&tmp);
+		for (int i = 0; i < 4; i++) path_push(&tmp, (float)(st->a * xs[i] + st->c * ys[i] + st->e), (float)(st->b * xs[i] + st->d * ys[i] + st->f));
+		if (clear)
+		{
+			Paint black = { PAINT_COLOR, 0xFF000000, JS_UNDEFINED };
+			int op = st->op;
+			double al = st->alpha;
+			st->op = OP_DEST_OUT; st->alpha = 1;
+			fill_polygons(c, &tmp, &black);
+			st->op = op; st->alpha = al;
+		}
+		else fill_polygons(c, &tmp, paint);
+		free(tmp.pts);
+		free(tmp.starts);
+		return;
+	}
+	double dx0 = st->a * x + st->e, dx1 = st->a * (x + w) + st->e;
+	double dy0 = st->d * y + st->f, dy1 = st->d * (y + h) + st->f;
+	if (dx0 > dx1) { double t = dx0; dx0 = dx1; dx1 = t; }
+	if (dy0 > dy1) { double t = dy0; dy0 = dy1; dy1 = t; }
+	int x0 = (int)floor(dx0 + 0.5), x1 = (int)floor(dx1 + 0.5), y0 = (int)floor(dy0 + 0.5), y1 = (int)floor(dy1 + 0.5);
+	int cx0, cy0, cx1, cy1;
+	clip_box(st, s, &cx0, &cy0, &cx1, &cy1);
+	if (x0 < cx0) x0 = cx0;
+	if (y0 < cy0) y0 = cy0;
+	if (x1 > cx1) x1 = cx1;
+	if (y1 > cy1) y1 = cy1;
+	if (x0 >= x1 || y0 >= y1) return;
+	s->version++;
+	if (clear)
+	{
+		for (int yy = y0; yy < y1; yy++) memset(s->px + yy * s->w + x0, 0, (x1 - x0) * 4);
+		return;
+	}
+	Sampler sm;
+	sampler_init(&sm, st, paint, c->ctx);
+	int op = st->op;
+	if (sm.type == PAINT_COLOR && (op == OP_COPY || (op == OP_SOURCE_OVER && (sm.color >> 24) == 255)))
+	{
+		for (int yy = y0; yy < y1; yy++)
+		{
+			uint32_t* row = s->px + yy * s->w;
+			for (int xx = x0; xx < x1; xx++) row[xx] = sm.color;
+		}
+		return;
+	}
+	for (int yy = y0; yy < y1; yy++)
+	{
+		uint32_t* row = s->px + yy * s->w;
+		for (int xx = x0; xx < x1; xx++) row[xx] = blend(op, sample(&sm, xx, yy), row[xx]);
+	}
+}
+
+/* --- polygon fill (non-zero winding, one sample per pixel) --------------------------------- */
+
+typedef struct { float x0, y0, x1, y1; int dir; } Edge;
+
+static int cmp_float(const void* a, const void* b)
+{
+	float x = *(const float*)a, y = *(const float*)b;
+	return x < y ? -1 : x > y;
+}
+
+static void fill_polygons(Ctx* c, const Path* p, const Paint* paint)
+{
+	Surface* s = ctx_surface(c);
+	if (!s || !s->px || p->n < 2) return;
+	State* st = &c->st;
+	int ne = 0;
+	Edge* edges = malloc(sizeof(Edge) * (p->n + p->nsub + 1));
+	if (!edges) return;
+	float miny = 1e30f, maxy = -1e30f;
+	for (int si = 0; si < p->nsub; si++)
+	{
+		int a = p->starts[si], b = si + 1 < p->nsub ? p->starts[si + 1] : p->n;
+		for (int i = a; i < b; i++)
+		{
+			Pt p0 = p->pts[i], p1 = p->pts[i + 1 < b ? i + 1 : a];
+			if (p0.y == p1.y) continue;
+			Edge* e = &edges[ne++];
+			if (p0.y < p1.y) { e->x0 = p0.x; e->y0 = p0.y; e->x1 = p1.x; e->y1 = p1.y; e->dir = 1; }
+			else { e->x0 = p1.x; e->y0 = p1.y; e->x1 = p0.x; e->y1 = p0.y; e->dir = -1; }
+			if (e->y0 < miny) miny = e->y0;
+			if (e->y1 > maxy) maxy = e->y1;
+		}
+	}
+	int cx0, cy0, cx1, cy1;
+	clip_box(st, s, &cx0, &cy0, &cx1, &cy1);
+	int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+	if (y0 < cy0) y0 = cy0;
+	if (y1 > cy1) y1 = cy1;
+	Sampler sm;
+	sampler_init(&sm, st, paint, c->ctx);
+	typedef struct { float x; int dir; } Cross;
+	Cross* xs = malloc(sizeof(Cross) * (ne + 1));
+	if (!xs) { free(edges); return; }
+	s->version++;
+	for (int y = y0; y < y1; y++)
+	{
+		float sy = y + 0.5f;
+		int nx = 0;
+		for (int i = 0; i < ne; i++)
+		{
+			Edge* e = &edges[i];
+			if (sy < e->y0 || sy >= e->y1) continue;
+			xs[nx].x = e->x0 + (sy - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0);
+			xs[nx].dir = e->dir;
+			nx++;
+		}
+		/* sort crossings by x (insertion sort: few per row) */
+		for (int i = 1; i < nx; i++)
+		{
+			Cross t = xs[i];
+			int j = i - 1;
+			while (j >= 0 && xs[j].x > t.x) { xs[j + 1] = xs[j]; j--; }
+			xs[j + 1] = t;
+		}
+		int wind = 0;
+		uint32_t* row = s->px + y * s->w;
+		for (int i = 0; i + 1 <= nx; i++)
+		{
+			wind += xs[i].dir;
+			if (wind == 0 || i + 1 >= nx) continue;
+			int xa = (int)floorf(xs[i].x + 0.5f), xb = (int)floorf(xs[i + 1].x + 0.5f);
+			if (xa < cx0) xa = cx0;
+			if (xb > cx1) xb = cx1;
+			for (int x = xa; x < xb; x++) row[x] = blend(st->op, sample(&sm, x, y), row[x]);
+		}
+	}
+	free(xs);
+	free(edges);
+	(void)cmp_float;
+}
+
+/* --- drawImage ----------------------------------------------------------------------------- */
+
+static inline uint32_t bilinear(const Surface* src, double u, double v, int sx0, int sy0, int sx1, int sy1)
+{
+	u -= 0.5; v -= 0.5;
+	int x0 = (int)floor(u), y0 = (int)floor(v);
+	uint32_t fx = (uint32_t)((u - x0) * 256), fy = (uint32_t)((v - y0) * 256);
+	int x1 = x0 + 1, y1 = y0 + 1;
+	if (x0 < sx0) x0 = sx0;
+	if (y0 < sy0) y0 = sy0;
+	if (x1 > sx1 - 1) x1 = sx1 - 1;
+	if (y1 > sy1 - 1) y1 = sy1 - 1;
+	if (x0 > sx1 - 1) x0 = sx1 - 1;
+	if (y0 > sy1 - 1) y0 = sy1 - 1;
+	uint32_t p00 = src->px[y0 * src->w + x0], p10 = src->px[y0 * src->w + x1];
+	uint32_t p01 = src->px[y1 * src->w + x0], p11 = src->px[y1 * src->w + x1];
+	uint32_t top = scale_px(p00, 256 - fx) + scale_px(p10, fx);
+	uint32_t bot = scale_px(p01, 256 - fx) + scale_px(p11, fx);
+	return scale_px(top, 256 - fy) + scale_px(bot, fy);
+}
+
+static void draw_image(Ctx* c, Surface* src, double sx, double sy, double sw, double sh,
+	double dx, double dy, double dw, double dh)
+{
+	Surface* s = ctx_surface(c);
+	State* st = &c->st;
+	if (!s || !s->px || !src || !src->px || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
+	/* negative sizes flip the rectangle the other way */
+	if (sw < 0) { sx += sw; sw = -sw; }
+	if (sh < 0) { sy += sh; sh = -sh; }
+	if (dw < 0) { dx += dw; dw = -dw; }
+	if (dh < 0) { dy += dh; dh = -dh; }
+	/* clip the source rectangle to the source picture, adjusting the destination to match */
+	double kx = dw / sw, ky = dh / sh;
+	if (sx < 0) { dx -= sx * kx; dw += sx * kx; sw += sx; sx = 0; }
+	if (sy < 0) { dy -= sy * ky; dh += sy * ky; sh += sy; sy = 0; }
+	if (sx + sw > src->w) { double cut = sx + sw - src->w; sw -= cut; dw -= cut * kx; }
+	if (sy + sh > src->h) { double cut = sy + sh - src->h; sh -= cut; dh -= cut * ky; }
+	if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+
+	uint32_t ga = (uint32_t)(st->alpha * 256 + 0.5);
+	if (ga > 256) ga = 256;
+	if (ga == 0 && st->op != OP_COPY) return;
+	int op = st->op;
+	int cx0, cy0, cx1, cy1;
+	clip_box(st, s, &cx0, &cy0, &cx1, &cy1);
+
+	/* the destination quad in device space */
+	double qx[4], qy[4];
+	double ux[4] = { dx, dx + dw, dx + dw, dx }, uy[4] = { dy, dy, dy + dh, dy + dh };
+	double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+	for (int i = 0; i < 4; i++)
+	{
+		qx[i] = st->a * ux[i] + st->c * uy[i] + st->e;
+		qy[i] = st->b * ux[i] + st->d * uy[i] + st->f;
+		if (qx[i] < minx) minx = qx[i];
+		if (qx[i] > maxx) maxx = qx[i];
+		if (qy[i] < miny) miny = qy[i];
+		if (qy[i] > maxy) maxy = qy[i];
+	}
+	int x0 = (int)floor(minx + 0.5), x1 = (int)floor(maxx + 0.5), y0 = (int)floor(miny + 0.5), y1 = (int)floor(maxy + 0.5);
+	if (x0 < cx0) x0 = cx0;
+	if (y0 < cy0) y0 = cy0;
+	if (x1 > cx1) x1 = cx1;
+	if (y1 > cy1) y1 = cy1;
+	if (x0 >= x1 || y0 >= y1) return;
+	s->version++;
+
+	int isx0 = (int)floor(sx), isy0 = (int)floor(sy);
+	int isx1 = (int)ceil(sx + sw), isy1 = (int)ceil(sy + sh);
+	if (isx1 > src->w) isx1 = src->w;
+	if (isy1 > src->h) isy1 = src->h;
+
+	/* fast path: no scaling, no rotation, whole-pixel position */
+	bool axis = is_axis_aligned(st);
+	double scale_x = st->a * kx, scale_y = st->d * ky;
+	if (axis && fabs(scale_x - 1) < 1e-9 && fabs(scale_y - 1) < 1e-9)
+	{
+		double ox = st->a * dx + st->e - sx, oy = st->d * dy + st->f - sy;   /* device = source + o */
+		if (fabs(ox - floor(ox + 0.5)) < 1e-6 && fabs(oy - floor(oy + 0.5)) < 1e-6)
+		{
+			int iox = (int)floor(ox + 0.5), ioy = (int)floor(oy + 0.5);
+			for (int y = y0; y < y1; y++)
+			{
+				int syy = y - ioy;
+				if (syy < isy0 || syy >= isy1) continue;
+				uint32_t* drow = s->px + y * s->w;
+				const uint32_t* srow = src->px + syy * src->w;
+				int xa = x0, xb = x1;
+				if (xa - iox < isx0) xa = isx0 + iox;
+				if (xb - iox > isx1) xb = isx1 + iox;
+				if (op == OP_COPY && ga == 256) { if (xb > xa) memcpy(drow + xa, srow + xa - iox, (xb - xa) * 4); continue; }
+				if (op == OP_SOURCE_OVER && ga == 256)
+				{
+					for (int x = xa; x < xb; x++)
+					{
+						uint32_t p = srow[x - iox];
+						uint32_t a = p >> 24;
+						if (a == 255) drow[x] = p;
+						else if (a) drow[x] = blend(OP_SOURCE_OVER, p, drow[x]);
+					}
+					continue;
+				}
+				for (int x = xa; x < xb; x++) drow[x] = blend(op, scale_px(srow[x - iox], ga), drow[x]);
+			}
+			return;
+		}
+	}
+
+	/* general case: map each device pixel back into the source */
+	/* device -> user: inverse of the current transform */
+	double det = st->a * st->d - st->b * st->c;
+	if (fabs(det) < 1e-12) return;
+	double ia = st->d / det, ib = -st->b / det, ic = -st->c / det, id = st->a / det;
+	double ie = (st->c * st->f - st->d * st->e) / det, iff = (st->b * st->e - st->a * st->f) / det;
+	bool smooth = st->smoothing && !(axis && fabs(fabs(scale_x) - 1) < 1e-9 && fabs(fabs(scale_y) - 1) < 1e-9);
+	double inv_kx = sw / dw, inv_ky = sh / dh;
+	for (int y = y0; y < y1; y++)
+	{
+		uint32_t* drow = s->px + y * s->w;
+		double py = y + 0.5;
+		for (int x = x0; x < x1; x++)
+		{
+			double px = x + 0.5;
+			double uxx = ia * px + ic * py + ie, uyy = ib * px + id * py + iff;   /* user space */
+			double u = sx + (uxx - dx) * inv_kx, v = sy + (uyy - dy) * inv_ky;      /* source space */
+			if (u < sx || v < sy || u >= sx + sw || v >= sy + sh) continue;
+			uint32_t p;
+			if (smooth) p = bilinear(src, u, v, isx0, isy0, isx1, isy1);
+			else
+			{
+				int iu = (int)u, iv = (int)v;
+				if (iu >= src->w) iu = src->w - 1;
+				if (iv >= src->h) iv = src->h - 1;
+				p = src->px[iv * src->w + iu];
+			}
+			drow[x] = blend(op, scale_px(p, ga), drow[x]);
+		}
+	}
+}
+
+/* --- text ---------------------------------------------------------------------------------- */
+
+static int utf8_next(const char** sp, const char* end)
+{
+	const uint8_t* s = (const uint8_t*)*sp;
+	int c = *s++;
+	if (c >= 0x80)
+	{
+		int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+		c &= n == 3 ? 0x07 : n == 2 ? 0x0F : 0x1F;
+		while (n-- > 0 && (const char*)s < end && (*s & 0xC0) == 0x80) c = (c << 6) | (*s++ & 0x3F);
+	}
+	*sp = (const char*)s;
+	return c;
+}
+
+/* Width of a string in px at the given size (no transform). */
+static double text_width(const FontSpec* fs, const char* str, size_t len)
+{
+	if (fs->font < 0) return len * fs->size * 0.5;
+	Font* f = &fonts[fs->font];
+	float scale = stbtt_ScaleForMappingEmToPixels(&f->info, fs->size);
+	const char* p = str, *end = str + len;
+	double w = 0;
+	int prev = 0;
+	while (p < end)
+	{
+		int cp = utf8_next(&p, end);
+		int adv, lsb;
+		stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
+		if (prev) w += stbtt_GetCodepointKernAdvance(&f->info, prev, cp) * scale;
+		w += adv * scale + (fs->bold ? 1 : 0);
+		prev = cp;
+	}
+	return w;
+}
+
+static void draw_text(Ctx* c, const char* str, size_t len, double x, double y, double max_width, bool stroke)
+{
+	Surface* s = ctx_surface(c);
+	State* st = &c->st;
+	if (!s || !s->px || st->font.font < 0 || !len) return;
+	Font* f = &fonts[st->font.font];
+	const FontSpec* fs = &st->font;
+	double width = text_width(fs, str, len);
+	double squeeze = 1;
+	if (max_width > 0 && width > max_width) { squeeze = max_width / width; width = max_width; }
+	/* alignment (start/end are left/right: MV only draws left-to-right text) */
+	if (st->align == ALIGN_CENTER) x -= width / 2;
+	else if (st->align == ALIGN_RIGHT || st->align == ALIGN_END) x -= width;
+	float scale = stbtt_ScaleForMappingEmToPixels(&f->info, fs->size);
+	double asc = f->ascent * scale, desc = f->descent * scale;   /* desc is negative */
+	switch (st->baseline)
+	{
+	case BASE_TOP: case BASE_HANGING: y += asc; break;
+	case BASE_MIDDLE: y += (asc + desc) / 2; break;
+	case BASE_BOTTOM: case BASE_IDEOGRAPHIC: y += desc; break;
+	default: break;
+	}
+	/* only translation and scale are honoured for text */
+	double tsx = sqrt(st->a * st->a + st->b * st->b), tsy = sqrt(st->c * st->c + st->d * st->d);
+	double ox = st->a * x + st->c * y + st->e, oy = st->b * x + st->d * y + st->f;
+	float size_y = (float)(fs->size * tsy), size_x = (float)(fs->size * tsx * squeeze);
+	if (size_y < 1 || size_x < 0.5f) return;
+	float stroke_r = stroke ? (float)(st->line_width * tsy / 2) : 0;
+	if (stroke && stroke_r <= 0) return;
+	float dscale_x = scale * (float)(tsx * squeeze);
+
+	Sampler sm;
+	sampler_init(&sm, st, stroke ? &st->stroke : &st->fill, c->ctx);
+	int cx0, cy0, cx1, cy1;
+	clip_box(st, s, &cx0, &cy0, &cx1, &cy1);
+	s->version++;
+	double pen = ox;
+	int prev = 0;
+	const char* p = str, *end = str + len;
+	while (p < end)
+	{
+		int cp = utf8_next(&p, end);
+		if (prev) pen += stbtt_GetCodepointKernAdvance(&f->info, prev, cp) * dscale_x;
+		int adv, lsb;
+		stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
+		Glyph* g = glyph_get(st->font.font, cp, size_x, size_y, stroke_r, fs->bold);
+		if (g->cov)
+		{
+			int gx = (int)floor(pen + 0.5) + g->xoff, gy = (int)floor(oy + 0.5) + g->yoff;
+			for (int yy = 0; yy < g->h; yy++)
+			{
+				int dy = gy + yy;
+				if (dy < cy0 || dy >= cy1) continue;
+				uint32_t* row = s->px + dy * s->w;
+				const uint8_t* cov = g->cov + yy * g->w;
+				for (int xx = 0; xx < g->w; xx++)
+				{
+					int dx = gx + xx;
+					if (dx < cx0 || dx >= cx1 || !cov[xx]) continue;
+					row[dx] = blend(st->op, scale_px(sample(&sm, dx, dy), cov[xx] + (cov[xx] >> 7)), row[dx]);
+				}
+			}
+		}
+		pen += adv * dscale_x + (fs->bold ? tsx : 0);
+		prev = cp;
+	}
+}
+
+/* --- JS bindings ---------------------------------------------------------------------------- */
+
+static double arg_num(JSContext* ctx, JSValueConst v)
+{
+	double d = 0;
+	JS_ToFloat64(ctx, &d, v);
+	return d;
+}
+
+#define CTX_OR_THROW Ctx* c = ctx_get(ctx, this_val); if (!c) return JS_EXCEPTION
+
+static JSValue js_ctx_save(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	if (c->depth >= MAX_SAVE) return JS_UNDEFINED;
+	State* sv = &c->stack[c->depth++];
+	*sv = c->st;
+	sv->fill.obj = JS_DupValue(ctx, c->st.fill.obj);
+	sv->stroke.obj = JS_DupValue(ctx, c->st.stroke.obj);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_restore(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	if (c->depth <= 0) return JS_UNDEFINED;
+	paint_free(JS_GetRuntime(ctx), &c->st.fill);
+	paint_free(JS_GetRuntime(ctx), &c->st.stroke);
+	c->st = c->stack[--c->depth];
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_set_transform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	if (argc < 6)
+	{
+		/* setTransform() / setTransform(DOMMatrix-like) */
+		if (argc == 1 && JS_IsObject(argv[0]))
+		{
+			const char* k[6] = { "a", "b", "c", "d", "e", "f" };
+			double* dst[6] = { &c->st.a, &c->st.b, &c->st.c, &c->st.d, &c->st.e, &c->st.f };
+			for (int i = 0; i < 6; i++) { JSValue v = JS_GetPropertyStr(ctx, argv[0], k[i]); *dst[i] = arg_num(ctx, v); JS_FreeValue(ctx, v); }
+		}
+		else { c->st.a = 1; c->st.b = 0; c->st.c = 0; c->st.d = 1; c->st.e = 0; c->st.f = 0; }
+		return JS_UNDEFINED;
+	}
+	c->st.a = arg_num(ctx, argv[0]); c->st.b = arg_num(ctx, argv[1]); c->st.c = arg_num(ctx, argv[2]);
+	c->st.d = arg_num(ctx, argv[3]); c->st.e = arg_num(ctx, argv[4]); c->st.f = arg_num(ctx, argv[5]);
+	return JS_UNDEFINED;
+}
+
+static void mul_transform(State* st, double a, double b, double cc, double d, double e, double f)
+{
+	double na = st->a * a + st->c * b, nb = st->b * a + st->d * b;
+	double nc = st->a * cc + st->c * d, nd = st->b * cc + st->d * d;
+	double ne = st->a * e + st->c * f + st->e, nf = st->b * e + st->d * f + st->f;
+	st->a = na; st->b = nb; st->c = nc; st->d = nd; st->e = ne; st->f = nf;
+}
+
+static JSValue js_ctx_transform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	if (argc < 6) return JS_UNDEFINED;
+	mul_transform(&c->st, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]),
+		arg_num(ctx, argv[3]), arg_num(ctx, argv[4]), arg_num(ctx, argv[5]));
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_translate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	mul_transform(&c->st, 1, 0, 0, 1, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]));
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_scale(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	mul_transform(&c->st, arg_num(ctx, argv[0]), 0, 0, arg_num(ctx, argv[1]), 0, 0);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_rotate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	double r = arg_num(ctx, argv[0]), cs = cos(r), sn = sin(r);
+	mul_transform(&c->st, cs, sn, -sn, cs, 0, 0);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_reset_transform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	c->st.a = 1; c->st.b = 0; c->st.c = 0; c->st.d = 1; c->st.e = 0; c->st.f = 0;
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_fill_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), &c->st.fill, false);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_clear_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	fill_rect(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), NULL, true);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_stroke_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	double x = arg_num(ctx, argv[0]), y = arg_num(ctx, argv[1]), w = arg_num(ctx, argv[2]), h = arg_num(ctx, argv[3]);
+	double lw = c->st.line_width, hw = lw / 2;
+	fill_rect(c, x - hw, y - hw, w + lw, lw, &c->st.stroke, false);
+	fill_rect(c, x - hw, y + h - hw, w + lw, lw, &c->st.stroke, false);
+	fill_rect(c, x - hw, y + hw, lw, h - lw, &c->st.stroke, false);
+	fill_rect(c, x + w - hw, y + hw, lw, h - lw, &c->st.stroke, false);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_draw_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	Surface* src = source_surface(ctx, argv[0]);
+	if (!src || !src->px) return JS_UNDEFINED;   /* an image that hasn't loaded draws nothing */
+	double sx = 0, sy = 0, sw = src->w, sh = src->h, dx, dy, dw = src->w, dh = src->h;
+	if (argc >= 9)
+	{
+		sx = arg_num(ctx, argv[1]); sy = arg_num(ctx, argv[2]); sw = arg_num(ctx, argv[3]); sh = arg_num(ctx, argv[4]);
+		dx = arg_num(ctx, argv[5]); dy = arg_num(ctx, argv[6]); dw = arg_num(ctx, argv[7]); dh = arg_num(ctx, argv[8]);
+	}
+	else if (argc >= 5)
+	{
+		dx = arg_num(ctx, argv[1]); dy = arg_num(ctx, argv[2]); dw = arg_num(ctx, argv[3]); dh = arg_num(ctx, argv[4]);
+	}
+	else if (argc >= 3) { dx = arg_num(ctx, argv[1]); dy = arg_num(ctx, argv[2]); }
+	else return JS_UNDEFINED;
+	draw_image(c, src, sx, sy, sw, sh, dx, dy, dw, dh);
+	return JS_UNDEFINED;
+}
+
+static JSValue text_common(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, bool stroke)
+{
+	CTX_OR_THROW;
+	size_t len;
+	const char* s = JS_ToCStringLen(ctx, &len, argv[0]);
+	if (!s) return JS_EXCEPTION;
+	double mw = argc > 3 && !JS_IsUndefined(argv[3]) ? arg_num(ctx, argv[3]) : 0;
+	draw_text(c, s, len, arg_num(ctx, argv[1]), arg_num(ctx, argv[2]), mw, stroke);
+	JS_FreeCString(ctx, s);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_fill_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return text_common(ctx, this_val, argc, argv, false); }
+static JSValue js_ctx_stroke_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return text_common(ctx, this_val, argc, argv, true); }
+
+static JSValue js_ctx_measure_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	size_t len;
+	const char* s = JS_ToCStringLen(ctx, &len, argv[0]);
+	if (!s) return JS_EXCEPTION;
+	double w = text_width(&c->st.font, s, len);
+	JS_FreeCString(ctx, s);
+	JSValue res = JS_NewObject(ctx);
+	JS_SetPropertyStr(ctx, res, "width", JS_NewFloat64(ctx, w));
+	if (c->st.font.font >= 0)
+	{
+		Font* f = &fonts[c->st.font.font];
+		float scale = stbtt_ScaleForMappingEmToPixels(&f->info, c->st.font.size);
+		JS_SetPropertyStr(ctx, res, "actualBoundingBoxAscent", JS_NewFloat64(ctx, f->ascent * scale));
+		JS_SetPropertyStr(ctx, res, "actualBoundingBoxDescent", JS_NewFloat64(ctx, -f->descent * scale));
+		JS_SetPropertyStr(ctx, res, "fontBoundingBoxAscent", JS_NewFloat64(ctx, f->ascent * scale));
+		JS_SetPropertyStr(ctx, res, "fontBoundingBoxDescent", JS_NewFloat64(ctx, -f->descent * scale));
+	}
+	return res;
+}
+
+/* paths */
+static void ctx_point(Ctx* c, double x, double y, float* ox, float* oy)
+{
+	*ox = (float)(c->st.a * x + c->st.c * y + c->st.e);
+	*oy = (float)(c->st.b * x + c->st.d * y + c->st.f);
+}
+
+static JSValue js_ctx_begin_path(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	path_reset(&c->path);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_move_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	float x, y;
+	ctx_point(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), &x, &y);
+	path_new_sub(&c->path);
+	path_push(&c->path, x, y);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_line_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	float x, y;
+	ctx_point(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), &x, &y);
+	if (c->path.nsub == 0) path_new_sub(&c->path);
+	path_push(&c->path, x, y);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_close_path(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	/* subpaths are always closed when filled; a stroke of a closed path is drawn closed too */
+	CTX_OR_THROW;
+	c->path.closed_last = true;
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	double x = arg_num(ctx, argv[0]), y = arg_num(ctx, argv[1]), w = arg_num(ctx, argv[2]), h = arg_num(ctx, argv[3]);
+	double xs[4] = { x, x + w, x + w, x }, ys[4] = { y, y, y + h, y + h };
+	path_new_sub(&c->path);
+	for (int i = 0; i < 4; i++) { float px, py; ctx_point(c, xs[i], ys[i], &px, &py); path_push(&c->path, px, py); }
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_arc(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	double x = arg_num(ctx, argv[0]), y = arg_num(ctx, argv[1]), r = arg_num(ctx, argv[2]);
+	double a0 = arg_num(ctx, argv[3]), a1 = arg_num(ctx, argv[4]);
+	bool ccw = argc > 5 && JS_ToBool(ctx, argv[5]);
+	if (r < 0) return JS_ThrowRangeError(ctx, "negative radius");
+	double span = a1 - a0;
+	if (!ccw) { if (span < 0) span = fmod(span, 2 * M_PI) + 2 * M_PI; if (a1 - a0 >= 2 * M_PI) span = 2 * M_PI; }
+	else { if (span > 0) span = fmod(span, 2 * M_PI) - 2 * M_PI; if (a0 - a1 >= 2 * M_PI) span = -2 * M_PI; }
+	double scale = sqrt(fabs(c->st.a * c->st.d - c->st.b * c->st.c));
+	int n = (int)(fabs(span) * r * scale / 2) + 8;
+	if (n > 512) n = 512;
+	if (c->path.nsub == 0) path_new_sub(&c->path);
+	for (int i = 0; i <= n; i++)
+	{
+		double t = a0 + span * i / n;
+		float px, py;
+		ctx_point(c, x + cos(t) * r, y + sin(t) * r, &px, &py);
+		path_push(&c->path, px, py);
+	}
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_quadratic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	if (c->path.n == 0) return JS_UNDEFINED;
+	Pt p0 = c->path.pts[c->path.n - 1];
+	float cx, cy, x, y;
+	ctx_point(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), &cx, &cy);
+	ctx_point(c, arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), &x, &y);
+	for (int i = 1; i <= 16; i++)
+	{
+		float t = i / 16.0f, u = 1 - t;
+		path_push(&c->path, u * u * p0.x + 2 * u * t * cx + t * t * x, u * u * p0.y + 2 * u * t * cy + t * t * y);
+	}
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_bezier(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	if (c->path.n == 0) return JS_UNDEFINED;
+	Pt p0 = c->path.pts[c->path.n - 1];
+	float c1x, c1y, c2x, c2y, x, y;
+	ctx_point(c, arg_num(ctx, argv[0]), arg_num(ctx, argv[1]), &c1x, &c1y);
+	ctx_point(c, arg_num(ctx, argv[2]), arg_num(ctx, argv[3]), &c2x, &c2y);
+	ctx_point(c, arg_num(ctx, argv[4]), arg_num(ctx, argv[5]), &x, &y);
+	for (int i = 1; i <= 20; i++)
+	{
+		float t = i / 20.0f, u = 1 - t;
+		path_push(&c->path, u * u * u * p0.x + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * x,
+			u * u * u * p0.y + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * y);
+	}
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_fill(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	fill_polygons(c, &c->path, &c->st.fill);
+	return JS_UNDEFINED;
+}
+
+/* Strokes each segment as a filled quad (joins and caps are left square). */
+static JSValue js_ctx_stroke(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	Path* p = &c->path;
+	double scale = sqrt(fabs(c->st.a * c->st.d - c->st.b * c->st.c));
+	float hw = (float)(c->st.line_width * scale / 2);
+	if (hw < 0.5f) hw = 0.5f;
+	Path quads = { 0 };
+	for (int si = 0; si < p->nsub; si++)
+	{
+		int a = p->starts[si], b = si + 1 < p->nsub ? p->starts[si + 1] : p->n;
+		bool closed = (si == p->nsub - 1) ? p->closed_last : true;
+		int last = closed ? b : b - 1;
+		for (int i = a; i < last; i++)
+		{
+			Pt p0 = p->pts[i], p1 = p->pts[i + 1 < b ? i + 1 : a];
+			float dx = p1.x - p0.x, dy = p1.y - p0.y, len = sqrtf(dx * dx + dy * dy);
+			if (len < 1e-4f) continue;
+			float nx = -dy / len * hw, ny = dx / len * hw;
+			float ex = dx / len * hw, ey = dy / len * hw;   /* extend ends so corners meet */
+			path_new_sub(&quads);
+			path_push(&quads, p0.x - ex + nx, p0.y - ey + ny);
+			path_push(&quads, p1.x + ex + nx, p1.y + ey + ny);
+			path_push(&quads, p1.x + ex - nx, p1.y + ey - ny);
+			path_push(&quads, p0.x - ex - nx, p0.y - ey - ny);
+		}
+	}
+	fill_polygons(c, &quads, &c->st.stroke);
+	free(quads.pts);
+	free(quads.starts);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_clip(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	Path* p = &c->path;
+	if (p->n == 0) { c->st.cx0 = c->st.cy0 = c->st.cx1 = c->st.cy1 = 0; return JS_UNDEFINED; }
+	float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+	for (int i = 0; i < p->n; i++)
+	{
+		if (p->pts[i].x < minx) minx = p->pts[i].x;
+		if (p->pts[i].x > maxx) maxx = p->pts[i].x;
+		if (p->pts[i].y < miny) miny = p->pts[i].y;
+		if (p->pts[i].y > maxy) maxy = p->pts[i].y;
+	}
+	int x0 = (int)floorf(minx + 0.5f), y0 = (int)floorf(miny + 0.5f), x1 = (int)floorf(maxx + 0.5f), y1 = (int)floorf(maxy + 0.5f);
+	if (x0 > c->st.cx0) c->st.cx0 = x0;
+	if (y0 > c->st.cy0) c->st.cy0 = y0;
+	if (x1 < c->st.cx1) c->st.cx1 = x1;
+	if (y1 < c->st.cy1) c->st.cy1 = y1;
+	return JS_UNDEFINED;
+}
+
+static JSValue js_ctx_create_linear(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Gradient* g = calloc(1, sizeof(Gradient));
+	if (!g) return JS_ThrowOutOfMemory(ctx);
+	g->x0 = arg_num(ctx, argv[0]); g->y0 = arg_num(ctx, argv[1]); g->x1 = arg_num(ctx, argv[2]); g->y1 = arg_num(ctx, argv[3]);
+	JSValue obj = JS_NewObjectClass(ctx, gradient_class);
+	JS_SetOpaque(obj, g);
+	return obj;
+}
+
+static JSValue js_ctx_create_radial(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Gradient* g = calloc(1, sizeof(Gradient));
+	if (!g) return JS_ThrowOutOfMemory(ctx);
+	g->radial = true;
+	g->x0 = arg_num(ctx, argv[0]); g->y0 = arg_num(ctx, argv[1]); g->r0 = arg_num(ctx, argv[2]);
+	g->x1 = arg_num(ctx, argv[3]); g->y1 = arg_num(ctx, argv[4]); g->r1 = arg_num(ctx, argv[5]);
+	JSValue obj = JS_NewObjectClass(ctx, gradient_class);
+	JS_SetOpaque(obj, g);
+	return obj;
+}
+
+static JSValue js_ctx_create_pattern(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Surface* src = source_surface(ctx, argv[0]);
+	if (!src) return JS_NULL;
+	Pattern* p = calloc(1, sizeof(Pattern));
+	if (!p) return JS_ThrowOutOfMemory(ctx);
+	/* hold the surface object itself */
+	JSValue so = JS_GetOpaque(argv[0], surface_class) ? JS_DupValue(ctx, argv[0]) : JS_GetPropertyStr(ctx, argv[0], "_surface");
+	p->surf_obj = so;
+	p->s = src;
+	const char* rep = argc > 1 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
+	p->rx = p->ry = true;
+	if (rep)
+	{
+		if (!strcmp(rep, "repeat-x")) p->ry = false;
+		else if (!strcmp(rep, "repeat-y")) p->rx = false;
+		else if (!strcmp(rep, "no-repeat")) p->rx = p->ry = false;
+		JS_FreeCString(ctx, rep);
+	}
+	JSValue obj = JS_NewObjectClass(ctx, pattern_class);
+	JS_SetOpaque(obj, p);
+	return obj;
+}
+
+/* ctx._getPixels(x, y, w, h): un-premultiplied RGBA as an ArrayBuffer (getImageData in browser.js). */
+static JSValue js_ctx_get_pixels(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	Surface* s = ctx_surface(c);
+	int x, y, w, h;
+	to_int(ctx, &x, argv[0]); to_int(ctx, &y, argv[1]); to_int(ctx, &w, argv[2]); to_int(ctx, &h, argv[3]);
+	if (w <= 0 || h <= 0) return JS_ThrowRangeError(ctx, "getImageData: empty rectangle");
+	uint8_t* out = calloc((size_t)w * h, 4);
+	if (!out) return JS_ThrowOutOfMemory(ctx);
+	for (int yy = 0; yy < h; yy++)
+	{
+		int sy = y + yy;
+		if (!s || sy < 0 || sy >= s->h) continue;
+		for (int xx = 0; xx < w; xx++)
+		{
+			int sx = x + xx;
+			if (sx < 0 || sx >= s->w) continue;
+			uint32_t p = s->px[sy * s->w + sx];
+			uint32_t a = p >> 24;
+			uint8_t* o = out + ((size_t)yy * w + xx) * 4;
+			if (a == 0) continue;
+			o[0] = (uint8_t)((p & 0xFF) * 255 / a);
+			o[1] = (uint8_t)(((p >> 8) & 0xFF) * 255 / a);
+			o[2] = (uint8_t)(((p >> 16) & 0xFF) * 255 / a);
+			o[3] = (uint8_t)a;
+		}
+	}
+	JSValue buf = JS_NewArrayBufferCopy(ctx, out, (size_t)w * h * 4);
+	free(out);
+	return buf;
+}
+
+/* ctx._putPixels(uint8array, w, h, x, y[, dirtyX, dirtyY, dirtyW, dirtyH]) */
+static JSValue js_ctx_put_pixels(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	CTX_OR_THROW;
+	Surface* s = ctx_surface(c);
+	size_t size;
+	uint8_t* in = JS_GetUint8Array(ctx, &size, argv[0]);
+	if (!in) return JS_EXCEPTION;
+	int w, h, x, y;
+	to_int(ctx, &w, argv[1]); to_int(ctx, &h, argv[2]); to_int(ctx, &x, argv[3]); to_int(ctx, &y, argv[4]);
+	int rx = 0, ry = 0, rw = w, rh = h;
+	if (argc >= 9) { to_int(ctx, &rx, argv[5]); to_int(ctx, &ry, argv[6]); to_int(ctx, &rw, argv[7]); to_int(ctx, &rh, argv[8]); }
+	if (!s || !s->px || size < (size_t)w * h * 4) return JS_UNDEFINED;
+	s->version++;
+	for (int yy = ry; yy < ry + rh && yy < h; yy++)
+	{
+		if (yy < 0) continue;
+		int dy = y + yy;
+		if (dy < 0 || dy >= s->h) continue;
+		for (int xx = rx; xx < rx + rw && xx < w; xx++)
+		{
+			if (xx < 0) continue;
+			int dx = x + xx;
+			if (dx < 0 || dx >= s->w) continue;
+			const uint8_t* p = in + ((size_t)yy * w + xx) * 4;
+			Rgba col = (Rgba)p[0] | (Rgba)p[1] << 8 | (Rgba)p[2] << 16 | (Rgba)p[3] << 24;
+			s->px[dy * s->w + dx] = premul(col, 256);
+		}
+	}
+	return JS_UNDEFINED;
+}
+
+/* --- properties ------------------------------------------------------------------------------ */
+
+static void set_paint(JSContext* ctx, Paint* p, JSValueConst v)
+{
+	if (JS_IsString(v))
+	{
+		const char* s = JS_ToCString(ctx, v);
+		Rgba col;
+		if (s && parse_color(s, &col))
+		{
+			JS_FreeValue(ctx, p->obj);
+			p->type = PAINT_COLOR;
+			p->color = col;
+			p->obj = JS_DupValue(ctx, v);
+		}
+		if (s) JS_FreeCString(ctx, s);
+		return;
+	}
+	if (JS_GetOpaque(v, gradient_class)) { JS_FreeValue(ctx, p->obj); p->type = PAINT_GRADIENT; p->obj = JS_DupValue(ctx, v); }
+	else if (JS_GetOpaque(v, pattern_class)) { JS_FreeValue(ctx, p->obj); p->type = PAINT_PATTERN; p->obj = JS_DupValue(ctx, v); }
+}
+
+static JSValue get_paint(JSContext* ctx, const Paint* p)
+{
+	if (!JS_IsUndefined(p->obj)) return JS_DupValue(ctx, p->obj);
+	return JS_NewString(ctx, "#000000");
+}
+
+static JSValue js_get_fill(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return get_paint(ctx, &c->st.fill); }
+static JSValue js_set_fill(JSContext* ctx, JSValueConst this_val, JSValueConst v) { CTX_OR_THROW; set_paint(ctx, &c->st.fill, v); return JS_UNDEFINED; }
+static JSValue js_get_stroke(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return get_paint(ctx, &c->st.stroke); }
+static JSValue js_set_stroke(JSContext* ctx, JSValueConst this_val, JSValueConst v) { CTX_OR_THROW; set_paint(ctx, &c->st.stroke, v); return JS_UNDEFINED; }
+
+static JSValue js_get_alpha(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewFloat64(ctx, c->st.alpha); }
+static JSValue js_set_alpha(JSContext* ctx, JSValueConst this_val, JSValueConst v)
+{
+	CTX_OR_THROW;
+	double a;
+	if (JS_ToFloat64(ctx, &a, v) == 0 && a >= 0 && a <= 1) c->st.alpha = a;
+	return JS_UNDEFINED;
+}
+
+static JSValue js_get_line_width(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewFloat64(ctx, c->st.line_width); }
+static JSValue js_set_line_width(JSContext* ctx, JSValueConst this_val, JSValueConst v)
+{
+	CTX_OR_THROW;
+	double a;
+	if (JS_ToFloat64(ctx, &a, v) == 0 && a > 0 && isfinite(a)) c->st.line_width = a;
+	return JS_UNDEFINED;
+}
+
+static JSValue js_get_op(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewString(ctx, op_names[c->st.op]); }
+static JSValue js_set_op(JSContext* ctx, JSValueConst this_val, JSValueConst v)
+{
+	CTX_OR_THROW;
+	const char* s = JS_ToCString(ctx, v);
+	if (!s) return JS_EXCEPTION;
+	for (int i = 0; i < OP_COUNT; i++) if (!strcmp(s, op_names[i])) { c->st.op = i; break; }
+	if (!strcmp(s, "add")) c->st.op = OP_LIGHTER;
+	JS_FreeCString(ctx, s);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_get_font(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewString(ctx, c->st.font.css); }
+static JSValue js_set_font(JSContext* ctx, JSValueConst this_val, JSValueConst v)
+{
+	CTX_OR_THROW;
+	const char* s = JS_ToCString(ctx, v);
+	if (!s) return JS_EXCEPTION;
+	parse_font(s, &c->st.font);
+	JS_FreeCString(ctx, s);
+	return JS_UNDEFINED;
+}
+
+static int find_name(const char* const* names, int n, const char* s)
+{
+	for (int i = 0; i < n; i++) if (!strcmp(names[i], s)) return i;
+	return -1;
+}
+
+static JSValue js_get_align(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewString(ctx, align_names[c->st.align]); }
+static JSValue js_set_align(JSContext* ctx, JSValueConst this_val, JSValueConst v)
+{
+	CTX_OR_THROW;
+	const char* s = JS_ToCString(ctx, v);
+	if (!s) return JS_EXCEPTION;
+	int i = find_name(align_names, 5, s);
+	if (i >= 0) c->st.align = i;
+	JS_FreeCString(ctx, s);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_get_baseline(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewString(ctx, baseline_names[c->st.baseline]); }
+static JSValue js_set_baseline(JSContext* ctx, JSValueConst this_val, JSValueConst v)
+{
+	CTX_OR_THROW;
+	const char* s = JS_ToCString(ctx, v);
+	if (!s) return JS_EXCEPTION;
+	int i = find_name(baseline_names, 6, s);
+	if (i >= 0) c->st.baseline = i;
+	JS_FreeCString(ctx, s);
+	return JS_UNDEFINED;
+}
+
+static JSValue js_get_smoothing(JSContext* ctx, JSValueConst this_val) { CTX_OR_THROW; return JS_NewBool(ctx, c->st.smoothing); }
+static JSValue js_set_smoothing(JSContext* ctx, JSValueConst this_val, JSValueConst v) { CTX_OR_THROW; c->st.smoothing = JS_ToBool(ctx, v); return JS_UNDEFINED; }
+
+static const JSCFunctionListEntry context_proto_funcs[] = {
+	JS_CFUNC_DEF("save", 0, js_ctx_save),
+	JS_CFUNC_DEF("restore", 0, js_ctx_restore),
+	JS_CFUNC_DEF("setTransform", 6, js_ctx_set_transform),
+	JS_CFUNC_DEF("transform", 6, js_ctx_transform),
+	JS_CFUNC_DEF("translate", 2, js_ctx_translate),
+	JS_CFUNC_DEF("scale", 2, js_ctx_scale),
+	JS_CFUNC_DEF("rotate", 1, js_ctx_rotate),
+	JS_CFUNC_DEF("resetTransform", 0, js_ctx_reset_transform),
+	JS_CFUNC_DEF("fillRect", 4, js_ctx_fill_rect),
+	JS_CFUNC_DEF("clearRect", 4, js_ctx_clear_rect),
+	JS_CFUNC_DEF("strokeRect", 4, js_ctx_stroke_rect),
+	JS_CFUNC_DEF("drawImage", 9, js_ctx_draw_image),
+	JS_CFUNC_DEF("fillText", 4, js_ctx_fill_text),
+	JS_CFUNC_DEF("strokeText", 4, js_ctx_stroke_text),
+	JS_CFUNC_DEF("measureText", 1, js_ctx_measure_text),
+	JS_CFUNC_DEF("beginPath", 0, js_ctx_begin_path),
+	JS_CFUNC_DEF("moveTo", 2, js_ctx_move_to),
+	JS_CFUNC_DEF("lineTo", 2, js_ctx_line_to),
+	JS_CFUNC_DEF("closePath", 0, js_ctx_close_path),
+	JS_CFUNC_DEF("rect", 4, js_ctx_rect),
+	JS_CFUNC_DEF("arc", 6, js_ctx_arc),
+	JS_CFUNC_DEF("quadraticCurveTo", 4, js_ctx_quadratic),
+	JS_CFUNC_DEF("bezierCurveTo", 6, js_ctx_bezier),
+	JS_CFUNC_DEF("fill", 0, js_ctx_fill),
+	JS_CFUNC_DEF("stroke", 0, js_ctx_stroke),
+	JS_CFUNC_DEF("clip", 0, js_ctx_clip),
+	JS_CFUNC_DEF("createLinearGradient", 4, js_ctx_create_linear),
+	JS_CFUNC_DEF("createRadialGradient", 6, js_ctx_create_radial),
+	JS_CFUNC_DEF("createPattern", 2, js_ctx_create_pattern),
+	JS_CFUNC_DEF("_getPixels", 4, js_ctx_get_pixels),
+	JS_CFUNC_DEF("_putPixels", 9, js_ctx_put_pixels),
+	JS_CGETSET_DEF("fillStyle", js_get_fill, js_set_fill),
+	JS_CGETSET_DEF("strokeStyle", js_get_stroke, js_set_stroke),
+	JS_CGETSET_DEF("globalAlpha", js_get_alpha, js_set_alpha),
+	JS_CGETSET_DEF("lineWidth", js_get_line_width, js_set_line_width),
+	JS_CGETSET_DEF("globalCompositeOperation", js_get_op, js_set_op),
+	JS_CGETSET_DEF("font", js_get_font, js_set_font),
+	JS_CGETSET_DEF("textAlign", js_get_align, js_set_align),
+	JS_CGETSET_DEF("textBaseline", js_get_baseline, js_set_baseline),
+	JS_CGETSET_DEF("imageSmoothingEnabled", js_get_smoothing, js_set_smoothing),
+};
+
+/* ------------------------------------------------------------------------------------------ */
+/* Showing a surface on the top screen, and screenshots                                       */
+
+/* Scales the surface to fit the 400x240 top screen (area averaging), centred, into the
+ * framebuffer (BGR, stored in columns from the bottom). */
+static JSValue js_present(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	Surface* s = source_surface(ctx, argv[0]);
+	if (!s || !s->px || !s->w || !s->h) return JS_UNDEFINED;
+	u16 fbw, fbh;
+	u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fbw, &fbh);   /* fbw = 240 (rows), fbh = 400 (columns) */
+	const int W = 400, H = 240;
+	double scale = fmin((double)W / s->w, (double)H / s->h);
+	int ow = (int)(s->w * scale), oh = (int)(s->h * scale);
+	int ox = (W - ow) / 2, oy = (H - oh) / 2;
+	memset(fb, 0, (size_t)W * H * 3);
+	for (int x = 0; x < ow; x++)
+	{
+		int sx0 = (int)(x / scale), sx1 = (int)((x + 1) / scale);
+		if (sx1 <= sx0) sx1 = sx0 + 1;
+		if (sx1 > s->w) sx1 = s->w;
+		u8* col = fb + (size_t)(ox + x) * H * 3;
+		for (int y = 0; y < oh; y++)
+		{
+			int sy0 = (int)(y / scale), sy1 = (int)((y + 1) / scale);
+			if (sy1 <= sy0) sy1 = sy0 + 1;
+			if (sy1 > s->h) sy1 = s->h;
+			uint32_t r = 0, g = 0, b = 0, n = 0;
+			for (int yy = sy0; yy < sy1; yy++)
+			{
+				const uint32_t* row = s->px + yy * s->w;
+				for (int xx = sx0; xx < sx1; xx++)
+				{
+					uint32_t p = row[xx];   /* premultiplied over black = the colour as shown */
+					r += p & 0xFF; g += (p >> 8) & 0xFF; b += (p >> 16) & 0xFF;
+					n++;
+				}
+			}
+			u8* o = col + (H - 1 - (oy + y)) * 3;
+			o[0] = (u8)(b / n); o[1] = (u8)(g / n); o[2] = (u8)(r / n);
+		}
+	}
+	gfxFlushBuffers();
+	gfxSwapBuffers();
+	return JS_UNDEFINED;
+}
+
+static uint32_t crc_table[256];
+
+static uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n)
+{
+	if (!crc_table[1])
+		for (uint32_t i = 0; i < 256; i++)
+		{
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+			crc_table[i] = c;
+		}
+	crc = ~crc;
+	while (n--) crc = crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+	return ~crc;
+}
+
+static void put_be32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+
+static void png_chunk(FILE* f, const char* type, const uint8_t* data, uint32_t len)
+{
+	uint8_t hdr[8];
+	put_be32(hdr, len);
+	memcpy(hdr + 4, type, 4);
+	fwrite(hdr, 1, 8, f);
+	if (len) fwrite(data, 1, len, f);
+	uint32_t crc = crc32_update(0, (const uint8_t*)type, 4);
+	crc = crc32_update(crc, data, len);
+	uint8_t c[4];
+	put_be32(c, crc);
+	fwrite(c, 1, 4, f);
+}
+
+/* The raw PNG stream (a filter byte, then RGB, per row) from byte k on, n bytes. */
+static void raw_bytes(const Surface* s, size_t k, size_t n, uint8_t* out)
+{
+	size_t row = (size_t)s->w * 3 + 1;
+	for (size_t i = 0; i < n; i++, k++)
+	{
+		size_t y = k / row, c = k % row;
+		if (c == 0) { out[i] = 0; continue; }
+		uint32_t p = s->px[y * s->w + (c - 1) / 3];
+		out[i] = (p >> (((c - 1) % 3) * 8)) & 0xFF;
+	}
+}
+
+/* RT.screenshot(canvasOrSurface, path): writes an uncompressed PNG (stored deflate blocks), streamed
+ * in 64 KB pieces so it works when memory is short. */
+static JSValue js_screenshot(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	static uint8_t block[65535];
+	Surface* s = source_surface(ctx, argv[0]);
+	const char* path = JS_ToCString(ctx, argv[1]);
+	if (!s || !s->px || !path) { if (path) JS_FreeCString(ctx, path); return JS_FALSE; }
+	FILE* f = fopen(path, "wb");
+	JS_FreeCString(ctx, path);
+	if (!f) return JS_FALSE;
+	static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+	fwrite(sig, 1, 8, f);
+	uint8_t ihdr[13];
+	put_be32(ihdr, s->w);
+	put_be32(ihdr + 4, s->h);
+	ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;   /* 8-bit RGB */
+	png_chunk(f, "IHDR", ihdr, 13);
+
+	size_t raw_len = ((size_t)s->w * 3 + 1) * s->h;
+	size_t nblocks = (raw_len + 65534) / 65535;
+	uint32_t zlen = (uint32_t)(2 + raw_len + nblocks * 5 + 4);
+	uint8_t hdr[8];
+	put_be32(hdr, zlen);
+	memcpy(hdr + 4, "IDAT", 4);
+	fwrite(hdr, 1, 8, f);
+	uint32_t crc = crc32_update(0, (const uint8_t*)"IDAT", 4);
+	uint8_t zh[2] = { 0x78, 0x01 };
+	fwrite(zh, 1, 2, f);
+	crc = crc32_update(crc, zh, 2);
+	uint32_t a = 1, b2 = 0;
+	for (size_t pos = 0; pos < raw_len; pos += 65535)
+	{
+		size_t n = raw_len - pos < 65535 ? raw_len - pos : 65535;
+		uint8_t bh[5] = { (uint8_t)(pos + n >= raw_len ? 1 : 0), (uint8_t)(n & 0xFF), (uint8_t)(n >> 8),
+			(uint8_t)(~n & 0xFF), (uint8_t)((~n >> 8) & 0xFF) };
+		fwrite(bh, 1, 5, f);
+		crc = crc32_update(crc, bh, 5);
+		raw_bytes(s, pos, n, block);
+		for (size_t i = 0; i < n; i++) { a = (a + block[i]) % 65521; b2 = (b2 + a) % 65521; }
+		fwrite(block, 1, n, f);
+		crc = crc32_update(crc, block, n);
+	}
+	uint8_t ad[4];
+	put_be32(ad, (b2 << 16) | a);
+	fwrite(ad, 1, 4, f);
+	crc = crc32_update(crc, ad, 4);
+	uint8_t c[4];
+	put_be32(c, crc);
+	fwrite(c, 1, 4, f);
+	png_chunk(f, "IEND", NULL, 0);
+	bool ok = !ferror(f);
+	fclose(f);
+	return JS_NewBool(ctx, ok);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+
+/* RT.surfaceStats(): { count, bytes } of all live canvases and pictures. */
+static JSValue js_surface_stats(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+	JSValue o = JS_NewObject(ctx);
+	JS_SetPropertyStr(ctx, o, "count", JS_NewInt64(ctx, (int64_t)surf_count));
+	JS_SetPropertyStr(ctx, o, "bytes", JS_NewInt64(ctx, (int64_t)surf_bytes));
+	/* sizes of the big ones, as "WxH" strings */
+	if (argc > 0)
+	{
+		int32_t min_bytes = 0;
+		JS_ToInt32(ctx, &min_bytes, argv[0]);
+		JSValue big = JS_NewArray(ctx);
+		uint32_t n = 0;
+		for (Surface* it = surf_list; it; it = it->next)
+			if ((int64_t)it->w * it->h * 4 >= min_bytes)
+			{
+				char buf[32];
+				snprintf(buf, sizeof(buf), "%dx%d", it->w, it->h);
+				JS_SetPropertyUint32(ctx, big, n++, JS_NewString(ctx, buf));
+			}
+		JS_SetPropertyStr(ctx, o, "big", big);
+	}
+	return o;
+}
+
+void canvas_init(JSContext* ctx, JSValueConst rt_obj)
+{
+	JSRuntime* rt = JS_GetRuntime(ctx);
+	JS_NewClassID(rt, &surface_class);
+	JS_NewClass(rt, surface_class, &surface_def);
+	JS_NewClassID(rt, &context_class);
+	JS_NewClass(rt, context_class, &context_def);
+	JS_NewClassID(rt, &gradient_class);
+	JS_NewClass(rt, gradient_class, &gradient_def);
+	JS_NewClassID(rt, &pattern_class);
+	JS_NewClass(rt, pattern_class, &pattern_def);
+
+	JSValue sp = JS_NewObject(ctx);
+	JS_SetPropertyFunctionList(ctx, sp, surface_proto_funcs, sizeof(surface_proto_funcs) / sizeof(surface_proto_funcs[0]));
+	JS_SetPropertyStr(ctx, sp, "getContext2d", JS_NewCFunction(ctx, js_surface_context, "getContext2d", 0));
+	JS_SetClassProto(ctx, surface_class, sp);
+
+	JSValue cp = JS_NewObject(ctx);
+	JS_SetPropertyFunctionList(ctx, cp, context_proto_funcs, sizeof(context_proto_funcs) / sizeof(context_proto_funcs[0]));
+	JS_SetClassProto(ctx, context_class, JS_DupValue(ctx, cp));
+
+	JSValue gp = JS_NewObject(ctx);
+	JS_SetPropertyFunctionList(ctx, gp, gradient_proto_funcs, 1);
+	JS_SetClassProto(ctx, gradient_class, gp);
+	JS_SetClassProto(ctx, pattern_class, JS_NewObject(ctx));
+
+	/* browser.js extends the context prototype (getImageData etc.) through this */
+	JS_SetPropertyStr(ctx, rt_obj, "contextPrototype", cp);
+	JS_SetPropertyStr(ctx, rt_obj, "createSurface", JS_NewCFunction(ctx, js_create_surface, "createSurface", 2));
+	JS_SetPropertyStr(ctx, rt_obj, "decodeImage", JS_NewCFunction(ctx, js_decode_image, "decodeImage", 1));
+	JS_SetPropertyStr(ctx, rt_obj, "registerFont", JS_NewCFunction(ctx, js_register_font, "registerFont", 2));
+	JS_SetPropertyStr(ctx, rt_obj, "present", JS_NewCFunction(ctx, js_present, "present", 1));
+	JS_SetPropertyStr(ctx, rt_obj, "screenshot", JS_NewCFunction(ctx, js_screenshot, "screenshot", 2));
+	JS_SetPropertyStr(ctx, rt_obj, "surfaceStats", JS_NewCFunction(ctx, js_surface_stats, "surfaceStats", 0));
+}
