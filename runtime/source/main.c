@@ -2,8 +2,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "controls.h"
 #include "heap.h"
 #include "js.h"
+#include "loadscreen.h"
 #include "log.h"
 #include "savepath.h"
 
@@ -130,7 +132,10 @@ int main(int argc, char** argv)
 	if (savepath_resolve(save_dir, sizeof(save_dir))) log_printf("Saves: %s\n", save_dir);
 	else log_printf("Warning: couldn't create save folder %s\n", save_dir);
 
+	controls_init();
+
 	boot_step("Starting JavaScript...");
+	loadscreen_start();
 	if (!js_init())
 		log_printf("QuickJS failed to start (out of memory?).\n");
 	else
@@ -138,6 +143,7 @@ int main(int argc, char** argv)
 		js_run_boot();
 		js_exit();
 	}
+	loadscreen_stop();
 	if (aptMainLoop()) wait_for_button();
 
 	if (R_SUCCEEDED(rc)) romfsExit();

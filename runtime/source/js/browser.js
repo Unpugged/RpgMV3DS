@@ -648,7 +648,7 @@
         appName: 'Netscape', appVersion: '5.0', platform: 'Nintendo 3DS', vendor: '', product: 'Gecko',
         language: 'en-US', languages: ['en-US'], onLine: true, cookieEnabled: false, maxTouchPoints: 0,
         hardwareConcurrency: 1, standalone: false,
-        getGamepads: function () { return []; },
+        getGamepads: function () { return gamepads; },
         vibrate: function () { return false; },
         sendBeacon: function () { return false; },
         serviceWorker: undefined
@@ -875,39 +875,55 @@
         return Promise.resolve(this);
     };
 
-    // ---- input: 3DS buttons as keyboard keys ---------------------------------------------------------
-    // keyCodes from MV's Input.keyMapper: Z/Enter = ok, X/Escape = cancel/menu, Shift = dash,
-    // Q/W = page up/down, arrows = move.
-    var KEYS = [
-        [1 << 0, 90, 'z', 'KeyZ'],          // A: ok
-        [1 << 1, 88, 'x', 'KeyX'],          // B: cancel
-        [1 << 10, 16, 'Shift', 'ShiftLeft'], // X: dash
-        [1 << 11, 27, 'Escape', 'Escape'],  // Y: menu
-        [1 << 3, 13, 'Enter', 'Enter'],     // START: ok
-        [1 << 2, 17, 'Control', 'ControlLeft'], // SELECT
-        [1 << 9, 81, 'q', 'KeyQ'],          // L: page up
-        [1 << 8, 87, 'w', 'KeyW'],          // R: page down
-        [(1 << 4) | (1 << 28), 39, 'ArrowRight', 'ArrowRight'],
-        [(1 << 5) | (1 << 29), 37, 'ArrowLeft', 'ArrowLeft'],
-        [(1 << 6) | (1 << 30), 38, 'ArrowUp', 'ArrowUp'],
-        [(1 << 7) | (1 << 31), 40, 'ArrowDown', 'ArrowDown']
-    ];
-    var keyDown = [];
-    function keyEvent(type, k) {
-        var ev = new KeyboardEvent(type, { keyCode: k[1], which: k[1], key: k[2], code: k[3], bubbles: true, cancelable: true });
+    // ---- input: the Controls panel's map (controls.c) as a keyboard or a gamepad -------------------------
+    // Windows virtual-key codes are the browser's keyCodes. [key, code] of each:
+    var KEY_NAMES = {
+        8: ['Backspace', 'Backspace'], 9: ['Tab', 'Tab'], 13: ['Enter', 'Enter'], 16: ['Shift', 'ShiftLeft'],
+        17: ['Control', 'ControlLeft'], 18: ['Alt', 'AltLeft'], 19: ['Pause', 'Pause'], 20: ['CapsLock', 'CapsLock'],
+        27: ['Escape', 'Escape'], 32: [' ', 'Space'], 33: ['PageUp', 'PageUp'], 34: ['PageDown', 'PageDown'],
+        35: ['End', 'End'], 36: ['Home', 'Home'], 37: ['ArrowLeft', 'ArrowLeft'], 38: ['ArrowUp', 'ArrowUp'],
+        39: ['ArrowRight', 'ArrowRight'], 40: ['ArrowDown', 'ArrowDown'], 44: ['PrintScreen', 'PrintScreen'],
+        45: ['Insert', 'Insert'], 46: ['Delete', 'Delete'], 106: ['*', 'NumpadMultiply'], 107: ['+', 'NumpadAdd'],
+        109: ['-', 'NumpadSubtract'], 110: ['.', 'NumpadDecimal'], 111: ['/', 'NumpadDivide'],
+        144: ['NumLock', 'NumLock'], 145: ['ScrollLock', 'ScrollLock'], 186: [';', 'Semicolon'], 187: ['=', 'Equal'],
+        188: [',', 'Comma'], 189: ['-', 'Minus'], 190: ['.', 'Period'], 191: ['/', 'Slash'], 192: ['`', 'Backquote'],
+        219: ['[', 'BracketLeft'], 220: ['\\', 'Backslash'], 221: [']', 'BracketRight'], 222: ["'", 'Quote']
+    };
+    (function () {
+        var i, c;
+        for (i = 65; i <= 90; i++) { c = String.fromCharCode(i); KEY_NAMES[i] = [c.toLowerCase(), 'Key' + c]; }
+        for (i = 0; i < 10; i++) { KEY_NAMES[48 + i] = ['' + i, 'Digit' + i]; KEY_NAMES[96 + i] = ['' + i, 'Numpad' + i]; }
+        for (i = 1; i <= 12; i++) KEY_NAMES[111 + i] = ['F' + i, 'F' + i];
+    })();
+    var keysDown = [];
+    function keyEvent(type, vk) {
+        var k = KEY_NAMES[vk] || ['Unidentified', ''];
+        var ev = new KeyboardEvent(type, { keyCode: vk, which: vk, key: k[0], code: k[1], bubbles: true, cancelable: true });
         ev.ctrlKey = ev.shiftKey = ev.altKey = ev.metaKey = false;
         ev.repeat = false;
         document.dispatchEvent(ev);
         if (!ev._stop) global.dispatchEvent(ev);
     }
-    function updateInput(held) {
-        for (var i = 0; i < KEYS.length; i++) {
-            var on = (held & KEYS[i][0]) !== 0;
-            if (on !== !!keyDown[i]) {
-                keyDown[i] = on;
-                keyEvent(on ? 'keydown' : 'keyup', KEYS[i]);
-            }
+    // The standard layout's buttons, as XInput bits (0: the triggers, which are numbers of their own).
+    var PAD_BITS = [0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0, 0, 0x20, 0x10, 0x40, 0x80, 1, 2, 4, 8, 0];
+    var gamepads = [];
+    function updateInput(buttons, canvas) {
+        var now = RT.controls(buttons, canvas), was = keysDown;
+        if (now) {
+            keysDown = now;
+            was.forEach(function (vk) { if (now.indexOf(vk) < 0) keyEvent('keyup', vk); });
+            now.forEach(function (vk) { if (was.indexOf(vk) < 0) keyEvent('keydown', vk); });
         }
+        var p = RT.gamepad();
+        if (!p) { if (gamepads.length) gamepads = []; return; }
+        gamepads = [{
+            id: 'Xbox 360 Controller (XInput STANDARD GAMEPAD)', index: 0, connected: true, mapping: 'standard', timestamp: RT.now(),
+            buttons: PAD_BITS.map(function (bit, i) {
+                var v = i === 6 || i === 7 ? p[i - 5] : (p[0] & bit) ? 1 : 0;
+                return { pressed: v > 0.1, touched: v > 0, value: v };
+            }),
+            axes: [p[3], -p[4], p[5], -p[6]]   // down is positive in a browser
+        }];
     }
 
     // ---- require(): what plugins ask node.js / NW.js for -------------------------------------------
@@ -1056,16 +1072,16 @@
     var lowMemoryReported = false;
 
     // ---- the frame -----------------------------------------------------------------------------------
-    var frameNo = 0, lastShown = -1, shots = 0, comboHeld = false, lastScene = null;
+    var frameNo = 0, lastShown = -1, shots = 0, lastScene = null;
     var sceneGcAt = -1;
     var lastMemoryLog = 0;
     var perf = { start: RT.now(), frames: 0, loads: 0, timers: 0, game: 0, screen: 0, updates: 0 };
     RT.screenshotEvery = 0;            // boot.js may set this (frames between screenshots, for testing)
     RT.onFrame = null;
-    global.__rtFrame = function (held) {
+    global.__rtFrame = function () {
         frameNo++;
-        if (RT.autoInput) held |= RT.autoInput(frameNo);
-        updateInput(held);
+        var shownCanvas = global.Graphics && global.Graphics._canvas;
+        updateInput(RT.autoInput ? RT.autoInput(frameNo) : 0, shownCanvas && shownCanvas._surface);
         // queued loads (file reads, image decodes)
         var t0 = RT.now(), ntasks = 0;
         while (tasks.length) {
@@ -1106,11 +1122,10 @@
         var screenCanvas = global.Graphics && global.Graphics._canvas;
         if (screenCanvas && screenCanvas._surface) {
             var v = screenCanvas._surface.version;
-            if (v !== lastShown) { lastShown = v; RT.present(screenCanvas); }
-            var combo = (held & 0x304) === 0x304;   // L + R + SELECT
-            var wanted = combo && !comboHeld;
-            comboHeld = combo;
-            if (RT.shotWanted) { wanted = true; RT.shotWanted = false; }
+            var again = RT.needPresent();
+            if (v !== lastShown || again) { lastShown = v; RT.present(screenCanvas); }
+            var wanted = !!RT.shotWanted;
+            RT.shotWanted = false;
             if ((wanted || (RT.screenshotEvery && frameNo % RT.screenshotEvery === 0)) && shots < 40) {
                 var path = 'sdmc:/rpgcia/rpgmv3ds/shot' + (++shots) + '.png';
                 if (RT.screenshot(screenCanvas, path)) console.log('screenshot ' + path + ' (frame ' + frameNo + ')');
@@ -1140,7 +1155,9 @@
         if (sc !== lastScene) {
             lastScene = sc;
             if (sc) {
-                console.log('scene: ' + (sc.constructor && sc.constructor.name || '?') + ' (frame ' + frameNo + ')');
+                var scName = sc.constructor && sc.constructor.name || '?';
+                console.log('scene: ' + scName + ' (frame ' + frameNo + ')');
+                if (scName !== 'Scene_Boot') RT.loaded();
                 // Collect the last scene's windows and pictures (QuickJS doesn't count their pixels, so it
                 // wouldn't soon). A few frames later: until the new scene is drawn, pixi's renderer still
                 // holds the old one.

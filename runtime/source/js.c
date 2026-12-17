@@ -15,6 +15,7 @@
 #include "boot_js.h"
 #include "browser_js.h"
 #include "canvas.h"
+#include "host.h"
 #include "pagealloc.h"
 extern u32 __ctru_heap_size;
 
@@ -534,6 +535,7 @@ static void define_globals(void)
 	JS_SetPropertyStr(ctx, rto, "writeText", JS_NewCFunction(ctx, js_rt_write_text, "writeText", 2));
 	JS_SetPropertyStr(ctx, rto, "version", JS_NewString(ctx, JS_GetVersion()));
 	canvas_init(ctx, rto);
+	host_js_init(ctx, rto);
 	lazyjson_init(ctx, rto);
 	JS_SetPropertyStr(ctx, rto, "gameRoot", JS_NewString(ctx, game_root));
 	JS_SetPropertyStr(ctx, rto, "saveDir", JS_NewString(ctx, save_dir));
@@ -625,7 +627,7 @@ static bool run_linked(const char* name, const uint8_t* data, size_t size)
 }
 
 /* The game loop: once per screen refresh, the browser layer's __rtFrame runs input, timers and
- * animation frames, and shows the game canvas when it changed. START + SELECT quits. */
+ * animation frames, and shows the game canvas when it changed. */
 static void main_loop(void)
 {
 	JSValue global = JS_GetGlobalObject(ctx);
@@ -638,16 +640,14 @@ static void main_loop(void)
 		return;
 	}
 	int errors = 0;
+	host_input_start();
 	watchdog_run = true;
 	watchdog_thread = threadCreate(watchdog_main, NULL, 32 * 1024, 0x18, -2, false);
 	while (aptMainLoop())
 	{
-		hidScanInput();
-		u32 held = hidKeysHeld();
-		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) { log_printf("START + SELECT: quitting.\n"); break; }
-		JSValue arg = JS_NewInt64(ctx, held);
+		host_input_frame();
 		frame_start = osGetTime();
-		JSValue r = JS_Call(ctx, frame, global, 1, &arg);
+		JSValue r = JS_Call(ctx, frame, global, 0, NULL);
 		frame_start = 0;
 		collect_if_needed();
 		fit_gc_threshold();
@@ -661,6 +661,7 @@ static void main_loop(void)
 		log_screen_update();
 		gspWaitForVBlank();
 	}
+	host_input_stop();
 	log_flush();
 	watchdog_run = false;
 	if (watchdog_thread) { threadJoin(watchdog_thread, U64_MAX); threadFree(watchdog_thread); }

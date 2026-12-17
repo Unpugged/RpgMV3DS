@@ -5,6 +5,14 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- **The same bottom screen as VxAce3DS**: Controls (remap keyboard keys or an Xbox controller to the 3DS's
+  buttons, kept per game), Screen (Fit, Wider, Stretch), Screenshot (a BMP of the top screen in
+  `sd:/rpgcia/screenshots`) and the loading bar. The code is shared file for file; `host.c`/`host.h` hold this
+  engine's own parts. The default buttons are now VxAce3DS's: A = Z + Enter, B = X + Esc, X = A, Y = Shift (dash),
+  L/R = Page Up/Down, ZL = S, ZR = D, START = Esc (menu), SELECT = Ctrl.
+- Set to an Xbox controller, the game sees one through `navigator.getGamepads()`.
+- A thread reads the buttons 100 times a second, so a quick tap counts even when a frame takes half a second.
+- Gone: START + SELECT to quit (use the HOME Menu) and L + R + SELECT for a screenshot (use the button).
 - Each build logs to its own folder, `sd:/rpgcia/logs/<build label>/` (`log.txt` and `watchdog.txt`), so several
   games can be tested in a row and copied off together. The three launches before the last one are kept
   as `log-1.txt` (newest) to `log-3.txt`. Before, every game wrote `sd:/rpgcia/rpgmv3ds/log.txt`.

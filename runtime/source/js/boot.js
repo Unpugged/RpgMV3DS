@@ -5,7 +5,7 @@
 
 var RUN_CHECKS = false;
 // Testing without a CIA (the game copied to the SD card): save the game canvas every 300 frames.
-// In a CIA, L + R + SELECT saves one on demand instead.
+// On the console, the Screenshot button saves what the top screen shows instead.
 if (RT.gameRoot.indexOf('sdmc:') === 0) RT.screenshotEvery = 300;
 
 function fmt(ms) { return ms.toFixed(1) + ' ms'; }

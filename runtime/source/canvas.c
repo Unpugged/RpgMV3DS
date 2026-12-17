@@ -18,6 +18,8 @@
 #include "quickjs.h"
 
 #include "canvas.h"
+#include "controls.h"
+#include "host.h"
 #include "log.h"
 
 extern volatile const char* native_op;   /* js.c watchdog */
@@ -2798,7 +2800,7 @@ static const JSCFunctionListEntry context_proto_funcs[] = {
 /* ------------------------------------------------------------------------------------------ */
 /* Showing a surface on the top screen, and screenshots                                       */
 
-/* Scales the surface to fit the 400x240 top screen (area averaging), centred, into the
+/* Scales the surface onto the 400x240 top screen (area averaging), centred, into the
  * framebuffer (BGR, stored in columns from the bottom). */
 static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_present(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -2812,15 +2814,20 @@ static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, 
 {
 	canvas_frame++;
 	Surface* s = source_surface(ctx, argv[0]);
-	if (!s || !surface_ensure(s)) return JS_UNDEFINED;
+	if (s) canvas_present(s);
+	return JS_UNDEFINED;
+}
+
+void canvas_present(Surface* s)
+{
+	if (!surface_ensure(s)) return;
 	u16 fbw, fbh;
 	u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fbw, &fbh);   /* fbw = 240 (rows), fbh = 400 (columns) */
 	const int W = 400, H = 240;
-	double scale = fmin((double)W / s->w, (double)H / s->h);
-	int ow = (int)(s->w * scale), oh = (int)(s->h * scale);
-	int ox = (W - ow) / 2, oy = (H - oh) / 2;
-	if (ow > W) ow = W;
-	if (oh > H) oh = H;
+	int ox, oy, ow, oh;
+	host_picture_size(s->w, s->h);
+	graphics_screen_rect(controls_screen_size(), &ox, &oy, &ow, &oh);
+	const double step_x = (double)s->w / ow, step_y = (double)s->h / oh;
 	/* black borders (only where the picture doesn't cover) */
 	if (ox > 0) memset(fb, 0, (size_t)ox * H * 3);
 	if (ox + ow < W) memset(fb + (size_t)(ox + ow) * H * 3, 0, (size_t)(W - ox - ow) * H * 3);
@@ -2837,7 +2844,7 @@ static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, 
 	if (!recip[1]) for (int n = 1; n <= 64; n++) recip[n] = ((1u << 24) + n - 1) / n;
 	for (int x = 0; x < ow; x++)
 	{
-		int a0 = (int)(x / scale), a1 = (int)((x + 1) / scale);
+		int a0 = (int)(x * step_x), a1 = (int)((x + 1) * step_x);
 		if (a1 <= a0) a1 = a0 + 1;
 		if (a1 > s->w) a1 = s->w;
 		if (a1 - a0 > 8) a1 = a0 + 8;
@@ -2845,7 +2852,7 @@ static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, 
 	}
 	for (int y = 0; y < oh; y++)
 	{
-		int a0 = (int)(y / scale), a1 = (int)((y + 1) / scale);
+		int a0 = (int)(y * step_y), a1 = (int)((y + 1) * step_y);
 		if (a1 <= a0) a1 = a0 + 1;
 		if (a1 > s->h) a1 = s->h;
 		if (a1 - a0 > 8) a1 = a0 + 8;
@@ -2875,9 +2882,9 @@ static JSValue js_present_impl(JSContext* ctx, JSValueConst this_val, int argc, 
 			o[2] = (u8)(((rb & 0xFFFF) * m) >> 24);
 		}
 	}
+	host_draw_notice(fb);
 	gfxFlushBuffers();
 	gfxSwapBuffers();
-	return JS_UNDEFINED;
 }
 
 static uint32_t crc_table[256];

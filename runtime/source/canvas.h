@@ -26,6 +26,9 @@ typedef struct
  * createSurface / decodeImage / registerFont / present / screenshot / contextPrototype to RT. */
 void canvas_init(JSContext* ctx, JSValueConst rt_obj);
 
+/* Scales a canvas onto the top screen (the Screen panel's size) and shows it. */
+void canvas_present(Surface* s);
+
 /* The Surface behind a JS value, or NULL. */
 Surface* surface_get(JSValueConst v);
 
