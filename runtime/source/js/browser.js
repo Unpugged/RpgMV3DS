@@ -1051,7 +1051,7 @@
             Math.round(sf.bytes / 1024) + ' KB in ' + sf.drawn + ' of ' + sf.count + ' canvases, heap used ' + Math.round(m.heapUsed / 1024) +
             ' KB (' + Math.round(m.heapFree / 1024) + ' KB of it free gaps), big blocks ' + Math.round(m.pagesMapped / 1024) +
             ' KB, app free ' + Math.round(m.appFree / 1024) + ' KB; addresses: heap up to ' + m.heapTop.toString(16) +
-            ', big blocks from ' + m.pagesLowest.toString(16) + (sf.imagesDropped ? '; pictures dropped ' + sf.imagesDropped + ' (' +
+            ', big blocks from ' + m.pagesLowest.toString(16) + ', maps refused ' + m.mapsRefused + (sf.imagesDropped ? '; pictures dropped ' + sf.imagesDropped + ' (' +
             Math.round(sf.imagesDroppedBytes / 1024) + ' KB), decoded again ' + sf.imagesRedecoded + ' in ' + sf.imagesRedecodeMs + ' ms' : '') +
             (sf.scaledCacheBuilds ? '; scaled copies ' + Math.round(sf.scaledCacheBytes / 1024) + ' KB, used ' + sf.scaledCacheHits + ' times, made ' + sf.scaledCacheBuilds : '') +
             '; shapes made ' + m.shapesMade + ', prototype changes ' + m.protoChanges);

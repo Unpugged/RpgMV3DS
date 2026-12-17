@@ -5,6 +5,11 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- **Fear & Hunger's "Loading Error" after the intro (hardware)**: no big block was ever mapped below `0x0E000000` on
+  the 3DS, while the emulator does it freely; most likely the 3DS refuses a range that crosses that address. Pictures
+  then went to the ordinary heap, left 23-28 MB of unusable gaps there and the next picture didn't fit. Such a range
+  is now mapped in two calls. An emulator made to refuse those ranges fails like the 3DS did; with the fix a new game
+  gets to walking on Map074. The log counts maps that are still refused.
 - **The same bottom screen as VxAce3DS**: Controls (remap keyboard keys or an Xbox controller to the 3DS's
   buttons, kept per game), Screen (Fit, Wider, Stretch), Screenshot (a BMP of the top screen in
   `sd:/rpgcia/screenshots`) and the loading bar. The code is shared file for file; `host.c`/`host.h` hold this

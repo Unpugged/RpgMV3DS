@@ -8,6 +8,17 @@
  * The program's stack is at the end of the 128 MB, so this stops a little short of that. */
 #define HEAP_AREA_END 0x0FE00000u
 
+/* Maps or frees whole pages of that area, like svcControlMemory. The New 3DS's kernel refuses a range that
+ * crosses OS_HEAP_AREA_END (the end of the classic heap area), though it takes one on either side: such a
+ * range is done in two parts. (Azahar takes it whole, so only hardware showed this: no big block ever got
+ * below that address, and whatever didn't fit above it piled up in the malloc heap for good.) */
+bool heap_map_range(u32 start, u32 size);
+void heap_unmap_range(u32 start, u32 size);
+
+/* Times the kernel refused to map memory although enough was free, and the first of them, for the logs. */
+typedef struct { u32 count, start, size; Result rc; } HeapRefused;
+extern HeapRefused heap_refused;
+
 /* Bytes of the heap mapped right now, and how far sbrk has handed out. */
 size_t heap_mapped(void);
 size_t heap_used(void);
@@ -17,6 +28,8 @@ u32 heap_top(void);
 
 /* The linear heap size main.c asked for; __ctru_linear_heap_size is smaller if boot had to settle for less. */
 extern u32 heap_linear_wanted;
+/* Set in main.c: the linear (GPU) heap size to use instead when the full 124 MB is ours. */
+extern const u32 heap_big_linear;
 
 /* What the heap once covered stays taken (its free space ends up in small holes), so a pile of garbage costs
  * memory for good. True once the heap has grown by a few MB since the last time this said so: time to collect. */

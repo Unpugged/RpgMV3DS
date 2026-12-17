@@ -11,6 +11,7 @@
 
 /* Linear (GPU) memory: drawing is on the CPU for now, so it only needs the screen buffers (heap.c). */
 u32 __ctru_linear_heap_size = 6 * 1024 * 1024;
+const u32 heap_big_linear = 6 * 1024 * 1024;
 
 /* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
 u32 __ctru_heap_size = 0;

@@ -3,8 +3,8 @@
  * newlib's malloc carves everything out of one contiguous heap. A game churns through
  * multi-megabyte image buffers among millions of small script objects, and after a while the heap
  * is half empty yet has no hole big enough for the next image. So malloc, calloc, realloc and free
- * are wrapped (the linker's --wrap): blocks of BIG_MIN bytes or more are mapped page by page with
- * svcControlMemory, and freeing one returns its pages to the system, so physical memory never
+ * are wrapped (the linker's --wrap): blocks of BIG_MIN bytes or more get pages of their own
+ * (heap_map_range), and freeing one returns its pages to the system, so physical memory never
  * fragments. Addresses can: a block goes in the smallest free stretch that holds it, from the top of
  * the heap's address space down, and heap.c's malloc heap grows up from the bottom and moves on to a
  * free stretch when a block is in its way. Small blocks, and big ones when no pages are left, still
@@ -88,9 +88,7 @@ static int find_run(u32 n)
 
 static bool map_pages(u32 first, u32 n)
 {
-	u32 out;
-	if (R_FAILED(svcControlMemory(&out, OS_HEAP_AREA_BEGIN + first * PAGE, 0, n * PAGE, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
-		return false;
+	if (!heap_map_range(OS_HEAP_AREA_BEGIN + first * PAGE, n * PAGE)) return false;
 	mark(first, n, true);
 	mapped_bytes += n * PAGE;
 	if (mapped_bytes > peak_bytes) peak_bytes = mapped_bytes;
@@ -99,8 +97,7 @@ static bool map_pages(u32 first, u32 n)
 
 static void unmap_pages(u32 first, u32 n)
 {
-	u32 out;
-	svcControlMemory(&out, OS_HEAP_AREA_BEGIN + first * PAGE, 0, n * PAGE, MEMOP_FREE, 0);
+	heap_unmap_range(OS_HEAP_AREA_BEGIN + first * PAGE, n * PAGE);
 	mark(first, n, false);
 	mapped_bytes -= n * PAGE;
 }
@@ -254,6 +251,17 @@ void pagealloc_heap_pages(u32 start, u32 end, bool used)
 	LightLock_Lock(&lock);
 	set_bits(used_map, (start - OS_HEAP_AREA_BEGIN) / PAGE, (end - start) / PAGE, used);
 	LightLock_Unlock(&lock);
+}
+
+bool pagealloc_pages_free(u32 start, u32 end)
+{
+	init();
+	bool ok = true;
+	LightLock_Lock(&lock);
+	for (u32 i = (start - OS_HEAP_AREA_BEGIN) / PAGE; ok && i < (end - OS_HEAP_AREA_BEGIN + PAGE - 1) / PAGE; i++)
+		ok = i < AREA_PAGES && !page_used(i);
+	LightLock_Unlock(&lock);
+	return ok;
 }
 
 u32 pagealloc_free_run(u32 above, size_t bytes)

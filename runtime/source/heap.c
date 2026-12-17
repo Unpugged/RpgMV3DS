@@ -37,10 +37,46 @@ u32 heap_linear_wanted;
 HeapRaise heap_raise;
 
 #define FULL_APP (124u * 1024 * 1024)
-/* Linear (GPU) memory when the full 124 MB is ours. RpgMV3DS draws on the CPU for now, so the GPU
- * memory only holds the screen buffers (~1 MB); everything else goes to the main heap. Raise this
- * when drawing moves to the GPU. */
-#define BIG_LINEAR (6u * 1024 * 1024)
+
+HeapRefused heap_refused;
+
+static bool map_part(u32 start, u32 size)
+{
+	u32 tmp;
+	Result rc = svcControlMemory(&tmp, start, 0, size, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE);
+	if (R_SUCCEEDED(rc)) return true;
+	if (osGetMemRegionFree(MEMREGION_APPLICATION) >= size && heap_refused.count++ == 0)
+	{
+		heap_refused.start = start;
+		heap_refused.size = size;
+		heap_refused.rc = rc;
+	}
+	return false;
+}
+
+static void unmap_part(u32 start, u32 size)
+{
+	u32 tmp;
+	svcControlMemory(&tmp, start, 0, size, MEMOP_FREE, 0);
+}
+
+bool heap_map_range(u32 start, u32 size)
+{
+	if (start >= OS_HEAP_AREA_END || start + size <= OS_HEAP_AREA_END) return map_part(start, size);
+	u32 below = OS_HEAP_AREA_END - start;
+	if (!map_part(start, below)) return false;
+	if (map_part(OS_HEAP_AREA_END, size - below)) return true;
+	unmap_part(start, below);
+	return false;
+}
+
+void heap_unmap_range(u32 start, u32 size)
+{
+	if (start >= OS_HEAP_AREA_END || start + size <= OS_HEAP_AREA_END) { unmap_part(start, size); return; }
+	u32 below = OS_HEAP_AREA_END - start;
+	unmap_part(start, below);
+	unmap_part(OS_HEAP_AREA_END, size - below);
+}
 
 /* On a New 3DS, Luma's process manager starts apps that ask for the 124 MB mode (memory type 6)
  * in that kernel layout, but when Home Menu launches them with its "Old 3DS app memory" flag it
@@ -89,8 +125,8 @@ void __system_allocateHeaps(void)
 	raise_app_memory();
 	/* With the full 124 MB (raised or given), graphics memory can be much bigger than the size
 	 * main.c sets for the 64 MB mode. */
-	if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 100u * 1024 * 1024 && __ctru_linear_heap_size < BIG_LINEAR)
-		__ctru_linear_heap_size = BIG_LINEAR;
+	if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 100u * 1024 * 1024 && __ctru_linear_heap_size < heap_big_linear)
+		__ctru_linear_heap_size = heap_big_linear;
 
 	__ctru_heap = OS_HEAP_AREA_BEGIN;
 	if (R_FAILED(svcControlMemory(&tmp, __ctru_heap, 0, INITIAL, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
@@ -123,15 +159,15 @@ static void note_size(void) { if (!piece_start) __ctru_heap_size = mapped_end - 
 
 static bool grow_to(u32 end)
 {
-	u32 tmp;
 	u32 want = round_page(end);
 	u32 chunked = (end + CHUNK - 1) & ~(CHUNK - 1);
 	u32 limit = (u32)(uintptr_t)fake_heap_end;
 	if (chunked > limit) chunked = limit;
-	if (chunked > want &&
-		R_SUCCEEDED(svcControlMemory(&tmp, mapped_end, 0, chunked - mapped_end, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+	/* Never into a big block: the map says where they are, so a refusal below is always a real one. */
+	if (!pagealloc_pages_free(mapped_end, want)) return false;
+	if (chunked > want && pagealloc_pages_free(mapped_end, chunked) && heap_map_range(mapped_end, chunked - mapped_end))
 		want = chunked;
-	else if (R_FAILED(svcControlMemory(&tmp, mapped_end, 0, want - mapped_end, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+	else if (!heap_map_range(mapped_end, want - mapped_end))
 		return false;
 	pagealloc_heap_pages(mapped_end, want, true);
 	mapped_bytes += want - mapped_end;
@@ -142,9 +178,8 @@ static bool grow_to(u32 end)
 
 static void unmap_from(u32 keep)
 {
-	u32 tmp;
 	if (keep >= mapped_end) return;
-	svcControlMemory(&tmp, keep, 0, mapped_end - keep, MEMOP_FREE, 0);
+	heap_unmap_range(keep, mapped_end - keep);
 	pagealloc_heap_pages(keep, mapped_end, false);
 	mapped_bytes -= mapped_end - keep;
 	mapped_end = keep;
