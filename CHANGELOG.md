@@ -5,6 +5,9 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- Each build logs to its own folder, `sd:/rpgcia/logs/<build label>/` (`log.txt` and `watchdog.txt`), so several
+  games can be tested in a row and copied off together. The three launches before the last one are kept
+  as `log-1.txt` (newest) to `log-3.txt`. Before, every game wrote `sd:/rpgcia/rpgmv3ds/log.txt`.
 - **Catch-up limit**: the page clock (`performance.now()`) lets a frame advance only as far as the game
   can catch up within about 125 ms of work (from what its logic updates and drawing cost lately; at
   least one update, at most 15), and skips the rest. MV (and TDDP_FluidTimestep) run one logic update

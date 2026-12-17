@@ -219,7 +219,9 @@ static void watchdog_main(void* arg)
 		svcSleepThread(5000000000LL);
 		u64 fs = frame_start, now = osGetTime();
 		if (!fs || now - fs < 5000) continue;
-		FILE* f = fopen("sdmc:/rpgcia/rpgmv3ds/watchdog.txt", "a");
+		char path[256];
+		log_path(path, sizeof(path), "watchdog.txt");
+		FILE* f = fopen(path, "a");
 		if (f)
 		{
 			fprintf(f, "frame running %llu ms, native: %s\n", (unsigned long long)(now - fs), native_op);
@@ -637,7 +639,6 @@ static void main_loop(void)
 	}
 	int errors = 0;
 	watchdog_run = true;
-	remove("sdmc:/rpgcia/rpgmv3ds/watchdog.txt");
 	watchdog_thread = threadCreate(watchdog_main, NULL, 32 * 1024, 0x18, -2, false);
 	while (aptMainLoop())
 	{

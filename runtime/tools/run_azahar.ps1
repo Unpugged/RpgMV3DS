@@ -10,7 +10,16 @@
 param([string]$Cia = "", [string]$Title = "", [int]$Seconds = 120, [string]$Until = "BOOT DONE", [int]$Tail = 80, [int]$Gdb = 0)
 
 $azahar = "C:\Modding\3ds\Azahar\azahar.exe"
-$log = "$env:APPDATA\Azahar\sdmc\rpgcia\rpgmv3ds\log.txt"
+$logs = "$env:APPDATA\Azahar\sdmc\rpgcia\logs"
+# The runtime logs to rpgcia\logs\<build label>\log.txt. This run's log is the newest one written since
+# the start by this engine (another agent's run may be writing its own).
+function Find-RunLog([datetime]$Since) {
+    Get-ChildItem "$logs\*\log.txt" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $Since } |
+        Sort-Object LastWriteTime -Descending |
+        Where-Object { (Get-Content $_.FullName -TotalCount 2) -match 'RpgMV3DS runtime' } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+$log = $null
 
 Add-Type @"
 using System;
@@ -36,8 +45,7 @@ public static class AzWin {
 
 $saved = "$env:APPDATA\Azahar\config\qt-config.ini.rpgmv3ds-original"
 if (Test-Path $saved) { "Note: $saved is left from an older version of this script (it held Azahar's settings from before a run)." }
-# Two runs would write the same log.txt (and the older one never sees its -Until line once the log is
-# deleted, so it keeps going). Refuse to start while an earlier run of RpgMV3DS is still up; other
+# Two runs would get in each other's way (same log folder, same test save). Refuse to start while an earlier run of RpgMV3DS is still up; other
 # Azahar windows (another agent's tests) are not ours and are left alone.
 $ours = Get-CimInstance Win32_Process -Filter "Name='azahar.exe'" | Where-Object { $_.CommandLine -match 'rpgmv3ds|0c79e800' }
 if ($ours) { "An earlier RpgMV3DS run is still going (Azahar process " + (($ours | ForEach-Object { $_.ProcessId }) -join ', ') + "); stop it first."; exit 1 }
@@ -72,15 +80,15 @@ try {
         if (-not $app) { "Title $Title isn't installed in Azahar."; return }
         $target = $app.FullName
     }
-    Remove-Item $log -ErrorAction SilentlyContinue
+    $start = Get-Date
     $azArgs = "`"$target`""
     if ($Gdb) { $azArgs = "-g $Gdb $azArgs" }
     $proc = Start-Process $azahar -ArgumentList $azArgs -WindowStyle Hidden -PassThru
-    $start = Get-Date
     while (((Get-Date) - $start).TotalSeconds -lt $Seconds -and -not $proc.HasExited) {
         [void][AzWin]::HideAll($proc.Id)      # Qt may show its window after start-up; keep it hidden
         Start-Sleep -Milliseconds 500
-        if ($Until -and (Test-Path $log) -and (Select-String -Path $log -Pattern $Until -Quiet)) { break }
+        if (-not $log) { $log = Find-RunLog $start }
+        if ($Until -and $log -and (Select-String -Path $log -Pattern $Until -Quiet)) { break }
     }
     "Ran for $([int]((Get-Date) - $start).TotalSeconds) s."
 }
@@ -89,4 +97,5 @@ finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
     if ($inst -and -not $inst.HasExited) { Stop-Process -Id $inst.Id -Force -ErrorAction SilentlyContinue }
 }
-if (Test-Path $log) { Get-Content $log -Tail $Tail } else { "No runtime log: see $env:APPDATA\Azahar\log\azahar_log.txt" }
+if (-not $log -and $start) { $log = Find-RunLog $start }
+if ($log) { "Log: $log"; Get-Content $log -Tail $Tail } else { "No runtime log: see $env:APPDATA\Azahar\log\azahar_log.txt" }

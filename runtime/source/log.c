@@ -9,6 +9,7 @@
 
 static FILE* log_file;
 static u64 log_start, last_flush;
+static char log_dir[192];
 static bool at_line_start = true;
 
 /* Text waiting to be drawn on the bottom screen. A game can print thousands of lines while it loads,
@@ -74,13 +75,54 @@ static ssize_t stderr_write(struct _reent* r, void* fd, const char* ptr, size_t 
 
 static const devoptab_t stderr_dev = { .name = "stderr", .write_r = stderr_write };
 
-bool log_init(void)
+#define LOGS_ROOT "sdmc:/rpgcia/logs/"
+#define KEEP_OLD  3          /* earlier launches kept */
+
+/* The build label as a folder name: characters the SD card's file system refuses become '_'. */
+static void set_log_dir(const char* label)
+{
+	char name[128];
+	size_t n = 0;
+	for (; *label && n < sizeof(name) - 1; label++)
+		name[n++] = ((unsigned char)*label < 0x20 || strchr("\\/:*?\"<>|", *label)) ? '_' : *label;
+	while (n && (name[n - 1] == '.' || name[n - 1] == ' ')) n--;
+	name[n] = 0;
+	snprintf(log_dir, sizeof(log_dir), LOGS_ROOT "%s", n ? name : "dev");
+}
+
+void log_path(char* out, size_t size, const char* name)
+{
+	snprintf(out, size, "%s/%s", log_dir, name);
+}
+
+/* <base>.txt becomes <base>-1.txt, <base>-1.txt becomes <base>-2.txt...; the oldest is dropped. */
+static void keep_old(const char* base)
+{
+	char from[256], to[256];
+	for (int i = KEEP_OLD; i >= 1; i--)
+	{
+		snprintf(to, sizeof(to), "%s/%s-%d.txt", log_dir, base, i);
+		if (i > 1) snprintf(from, sizeof(from), "%s/%s-%d.txt", log_dir, base, i - 1);
+		else snprintf(from, sizeof(from), "%s/%s.txt", log_dir, base);
+		remove(to);          /* rename doesn't replace a file here */
+		rename(from, to);
+	}
+}
+
+bool log_init(const char* label)
 {
 	devoptab_list[STD_ERR] = &stderr_dev;
 	setvbuf(stderr, NULL, _IONBF, 0);
 	mkdir("sdmc:/rpgcia", 0777);
 	mkdir("sdmc:/rpgcia/rpgmv3ds", 0777);
-	log_file = fopen("sdmc:/rpgcia/rpgmv3ds/log.txt", "w");
+	set_log_dir(label);
+	mkdir("sdmc:/rpgcia/logs", 0777);
+	mkdir(log_dir, 0777);
+	keep_old("log");
+	keep_old("watchdog");
+	char path[256];
+	log_path(path, sizeof(path), "log.txt");
+	log_file = fopen(path, "w");
 	log_start = last_flush = osGetTime();
 	return log_file != NULL;
 }
