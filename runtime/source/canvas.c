@@ -2882,6 +2882,15 @@ void canvas_present(Surface* s)
 			o[2] = (u8)(((rb & 0xFFFF) * m) >> 24);
 		}
 	}
+	/* Until the game draws something that isn't black, the pug stays (bootpug.h). */
+	static bool shown;
+	if (!shown)
+	{
+		const u32 *p = (const u32*)fb, *end = p + (size_t)W * H * 3 / 4;
+		while (p < end && !*p) p++;
+		if (p == end) return;
+		shown = true;
+	}
 	host_draw_notice(fb);
 	gfxFlushBuffers();
 	gfxSwapBuffers();

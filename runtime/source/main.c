@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bootpug.h"
 #include "controls.h"
 #include "heap.h"
 #include "js.h"
@@ -53,21 +54,6 @@ static void wait_for_button(void)
 	}
 }
 
-/* Fill the top screen with one colour (both buffers) and show it, so a console that never
- * reaches the game still shows how far it got. */
-static void boot_colour(u8 r, u8 g, u8 b)
-{
-	for (int pass = 0; pass < 2; pass++)
-	{
-		u16 w, h;
-		u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
-		for (u32 i = 0; i < (u32)w * h; i++) { fb[i * 3] = b; fb[i * 3 + 1] = g; fb[i * 3 + 2] = r; }
-		gfxFlushBuffers();
-		gfxSwapBuffers();
-		gspWaitForVBlank();
-	}
-}
-
 /* Print a start-up step and put it on screen right away. */
 static void boot_step(const char* what)
 {
@@ -81,7 +67,7 @@ int main(int argc, char** argv)
 {
 	osSetSpeedupEnable(true);   /* 804 MHz + L2 cache on New 3DS */
 	gfxInitDefault();
-	boot_colour(0x20, 0x40, 0x20);   /* dark green top screen: main() is running */
+	bootpug_draw();   /* main() is running */
 	consoleInit(GFX_BOTTOM, NULL);
 	boot_step("RpgMV3DS starting...");
 

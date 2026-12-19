@@ -5,6 +5,8 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- An ASCII pug on the top screen while a game loads, instead of a plain colour (`bootpug.c`, the same file in both
+  runtimes). It stays until the game draws its first picture.
 - **Stable checkpoint `stable-mv-v2`** (the runtime of `rpgmv3ds_fearhunger_memory_1`): the first one that works on a
   New 3DS XL. Fear & Hunger gets past the intro to walking on Map074. Slow (3.5-7.5 fps), and no sound yet.
 - **Fear & Hunger's "Loading Error" after the intro (hardware)**: no big block was ever mapped below `0x0E000000` on

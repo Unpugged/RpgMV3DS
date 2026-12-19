@@ -1,7 +1,7 @@
 #pragma once
 /* What the bottom-screen code needs from the engine it runs in.
  *
- * controls, ctlpanel, loadscreen, screenshot, heap and pagealloc (.c and .h) and data/padart.bin are the same files in
+ * controls, ctlpanel, loadscreen, bootpug, screenshot, heap and pagealloc (.c and .h) and data/padart.bin are the same files in
  * VxAce3DS and RpgMV3DS; RpgPug's package-test.sh refuses to package a game if they differ. Only this
  * header and host.c are this engine's own. Change a shared file in both. */
 #include <3ds.h>
