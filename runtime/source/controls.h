@@ -67,6 +67,12 @@ typedef enum
 	SCREEN_SIZE_COUNT
 } ScreenSize;
 
+/* How much bigger the map is drawn than the rest (engines with HOST_ZOOM), in percent of the way from not at
+ * all to ZOOM_MAX, where one pixel of the game is one of the screen's. */
+#define ZOOM_MAX 100
+int controls_map_zoom(void);
+void controls_set_map_zoom(int zoom);
+
 ScreenSize controls_screen_size(void);
 void controls_set_screen_size(ScreenSize size);
 

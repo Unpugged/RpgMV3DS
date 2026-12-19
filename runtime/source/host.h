@@ -12,6 +12,8 @@
 
 #define HOST_DIR "sdmc:/rpgcia/rpgmv3ds"   /* loading times, autoinput.txt */
 #define host_font panelfont_bin
+#define HOST_ZOOM 0                        /* no map zoom here: the map and the windows end up in one canvas */
+static inline float host_zoom_factor(int zoom) { (void)zoom; return 1; }
 
 /* Buttons. MV games can run at a few frames a second here, so a quick tap would fall between two
  * frames: a small thread reads the buttons 100 times a second, and each frame gets everything that

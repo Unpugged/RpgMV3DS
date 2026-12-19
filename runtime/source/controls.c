@@ -202,6 +202,7 @@ const char* button_short_name(int b) { return buttons[b].brief; }
  *
  *   mode=keyboard
  *   screen=fit
+ *   zoom=0
  *   [keyboard]
  *   Z=A
  *   UP=DUP+CIRCLEUP
@@ -213,6 +214,11 @@ const char* button_short_name(int b) { return buttons[b].brief; }
 static const char* const mode_ids[CTL_MODE_COUNT] = { "keyboard", "xbox" };
 static const char* const screen_ids[SCREEN_SIZE_COUNT] = { "fit", "wider", "stretch" };
 static ScreenSize screen_size = SCREEN_FIT;
+
+static int map_zoom;
+
+int controls_map_zoom(void) { return map_zoom; }
+void controls_set_map_zoom(int zoom) { map_zoom = zoom < 0 ? 0 : zoom > ZOOM_MAX ? ZOOM_MAX : zoom; }
 
 ScreenSize controls_screen_size(void) { return screen_size; }
 void controls_set_screen_size(ScreenSize size) { if (size < SCREEN_SIZE_COUNT) screen_size = size; }
@@ -256,6 +262,7 @@ static bool load(void)
 				if (strcasecmp(line, "mode") == 0 && strcasecmp(eq + 1, mode_ids[m]) == 0) mode = m;
 			for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
 				if (strcasecmp(line, "screen") == 0 && strcasecmp(eq + 1, screen_ids[z]) == 0) screen_size = z;
+			if (strcasecmp(line, "zoom") == 0) controls_set_map_zoom(atoi(eq + 1));
 			continue;
 		}
 		for (int t = 0; t < controls_target_count(section); t++)
@@ -272,6 +279,7 @@ bool controls_save(void)
 	if (!f) { log_printf("Couldn't save the controls to %s\n", ini_path); return false; }
 	fprintf(f, "mode=%s\n", mode_ids[mode]);
 	fprintf(f, "screen=%s\n", screen_ids[screen_size]);
+	if (HOST_ZOOM) fprintf(f, "zoom=%d\n", map_zoom);
 	for (int m = 0; m < CTL_MODE_COUNT; m++)
 	{
 		fprintf(f, "\n[%s]\n", mode_ids[m]);
@@ -302,8 +310,8 @@ void controls_init(void)
 	for (int m = 0; m < CTL_MODE_COUNT; m++) controls_reset(m);
 	bool saved = load();
 	autoinput_load();
-	log_printf("Controls: %s, %s; screen: %s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
-	           screen_ids[screen_size]);
+	log_printf("Controls: %s, %s; screen: %s, map zoom: %d%%\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
+	           screen_ids[screen_size], map_zoom);
 }
 
 /* ---------------------------------------------------------------- test input */
@@ -311,7 +319,8 @@ void controls_init(void)
 /* A test hook for emulator runs, where a hidden window gets no keys: if autoinput.txt exists in HOST_DIR,
  * each line "<seconds> <button> [<seconds held>]" holds that button (an id from the buttons table:
  * A, START, DUP, ...) at that time since boot, for 0.2 s unless given, and "<seconds> TOUCH <x> <y>" taps the
- * bottom screen there. Each counts for at least one frame, however slow. Without the file nothing happens. */
+ * bottom screen there. Each counts for at least one frame, however slow. Ten seconds after the last one the log says
+ * "Test input: done", for scripts to stop at. Without the file nothing happens. */
 #define AUTOINPUT_PATH HOST_DIR "/autoinput.txt"
 #define AUTOINPUT_MAX 256
 static struct { u64 from, to; u32 key; s16 x, y; bool used; } autoinput[AUTOINPUT_MAX];
@@ -363,6 +372,13 @@ static u32 keys_held(void)
 	u64 now = autoinput_count ? osGetTime() : 0;
 	for (int i = 0; i < autoinput_count; i++)
 		if (autoinput[i].key != KEY_TOUCH && autoinput_on(i, now)) h |= autoinput[i].key;
+	static bool done;
+	if (autoinput_count && !done)
+	{
+		done = true;
+		for (int i = 0; i < autoinput_count && done; i++) done = autoinput[i].used && now > autoinput[i].to + 10000;
+		if (done) log_printf("Test input: done\n");
+	}
 	return h;
 }
 

@@ -547,6 +547,12 @@ static const char* const size_text[SCREEN_SIZE_COUNT][2] =
 	{ "Keeps its shape,", "black bars" }, { "A little wider,", "thinner bars" }, { "Fills the screen,", "most stretched" },
 };
 
+/* Map zoom, under the sizes (engines with HOST_ZOOM). */
+static const Rect zoom_bar = { 92, 186, 172, 6 };   /* what the knob's middle moves along */
+static const Rect zoom_area = { 80, 171, 196, 36 };   /* where a touch takes hold of it */
+#define KNOB_W 14
+#define KNOB_H 26
+
 /* The top screen at a fifth of its size, with where the picture goes and a circle from the game's
  * picture, which shows how much it gets stretched. */
 #define MINI_W 80
@@ -599,10 +605,34 @@ static void draw_screen_panel(void)
 	char info[96];
 	if (fw == sw && fh == sh) snprintf(info, sizeof(info), "This game's picture already fills the screen.");
 	else snprintf(info, sizeof(info), "Game picture %dx%d, top screen 400x240", graphics_width(), graphics_height());
-	text_mid(F_SMALL, (Rect){ 0, 176, W, 24 }, info, C_DIM);
+	if (HOST_ZOOM)
+	{
+		int zoom = controls_map_zoom(), at = zoom_bar.x + zoom_bar.w * zoom / ZOOM_MAX, mid = zoom_bar.y + zoom_bar.h / 2;
+		text(F_MEDIUM, 8, mid - font_up[F_MEDIUM] / 2, "Map zoom", C_WHITE);
+		box((Rect){ zoom_bar.x - 1, zoom_bar.y - 1, zoom_bar.w + 2, zoom_bar.h + 2 }, C_BLACK, C_LINE);
+		fill(zoom_bar.x, zoom_bar.y, at - zoom_bar.x, zoom_bar.h, C_ACCENT);
+		box((Rect){ at - KNOB_W / 2, mid - KNOB_H / 2, KNOB_W, KNOB_H }, C_KEY_ON, C_LINE_ON);
+		char times[16];
+		if (zoom) snprintf(times, sizeof(times), "%.1fx", host_zoom_factor(zoom));
+		text_mid(F_MEDIUM, (Rect){ 276, mid - 12, 40, 24 }, zoom ? times : "Off", zoom ? C_WHITE : C_TEXT);
+	}
+	else text_mid(F_SMALL, (Rect){ 0, 176, W, 24 }, info, C_DIM);
 
 	fill(0, FOOT_Y, W, H - FOOT_Y, C_BAR);
-	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, "Tap a size: the top screen shows it right away", C_DIM);
+	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, HOST_ZOOM ? "Drag to make the map bigger; windows stay as they are" : "Tap a size: the top screen shows it right away", C_DIM);
+}
+
+/* The knob follows the stylus; near the left end it snaps to off. True if that changed anything. */
+static bool on_zoom_drag(int x)
+{
+	int zoom = ((x - zoom_bar.x) * ZOOM_MAX + zoom_bar.w / 2) / zoom_bar.w;
+	if (zoom < 4) zoom = 0;
+	int before = controls_map_zoom();
+	controls_set_map_zoom(zoom);
+	if (controls_map_zoom() == before) return false;
+	changed = true;
+	graphics_reshow();
+	return true;
 }
 
 /* Returns false when the panel should close. */
@@ -652,6 +682,7 @@ static void run_panel(Panel which)
 	changed = false;
 
 	bool redraw = true, touching = true;   /* the tap that opened the panel is still down */
+	bool dragging = false;
 	u32 held = ~0u;
 	while (aptMainLoop())
 	{
@@ -678,6 +709,9 @@ static void run_panel(Panel which)
 		bool touch = controls_touch(&tx, &ty);
 		bool tap = touch && !touching;
 		touching = touch;
+		if (tap && HOST_ZOOM && which == P_SCREEN && inside(zoom_area, tx, ty)) dragging = true;
+		if (!touch) dragging = false;
+		if (dragging) { redraw = on_zoom_drag(tx); continue; }
 		if (!tap) continue;
 		redraw = true;
 		if (!(which == P_SCREEN ? on_screen_tap(tx, ty) : on_tap(tx, ty))) break;

@@ -5,6 +5,7 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- The shared bottom-screen files from VxAce3DS, where they gained a map zoom slider. It isn't shown here (`HOST_ZOOM` 0).
 - An ASCII pug on the top screen while a game loads, instead of a plain colour (`bootpug.c`, the same file in both
   runtimes). It stays until the game draws its first picture.
 - **Stable checkpoint `stable-mv-v2`** (the runtime of `rpgmv3ds_fearhunger_memory_1`): the first one that works on a
