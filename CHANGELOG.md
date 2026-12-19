@@ -5,6 +5,8 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased (quickjs branch)
 
+- **Stable checkpoint `stable-mv-v2`** (the runtime of `rpgmv3ds_fearhunger_memory_1`): the first one that works on a
+  New 3DS XL. Fear & Hunger gets past the intro to walking on Map074. Slow (3.5-7.5 fps), and no sound yet.
 - **Fear & Hunger's "Loading Error" after the intro (hardware)**: no big block was ever mapped below `0x0E000000` on
   the 3DS, while the emulator does it freely; most likely the 3DS refuses a range that crosses that address. Pictures
   then went to the ordinary heap, left 23-28 MB of unusable gaps there and the next picture didn't fit. Such a range
