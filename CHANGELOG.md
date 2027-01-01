@@ -3,7 +3,7 @@
 What changed in the RpgMV3DS runtime, newest first. Every change gets a line here when it is
 committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.md).
 
-## Unreleased (quickjs branch)
+## Unreleased (on master)
 
 - The shared bottom-screen files from VxAce3DS, where they gained a map zoom slider. It isn't shown here (`HOST_ZOOM` 0).
 - An ASCII pug on the top screen while a game loads, instead of a plain colour (`bootpug.c`, the same file in both
