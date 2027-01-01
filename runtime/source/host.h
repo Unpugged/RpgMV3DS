@@ -1,16 +1,18 @@
 #pragma once
-/* What the bottom-screen code needs from the engine it runs in.
- *
- * controls, ctlpanel, loadscreen, bootpug, screenshot, savepath, heap, pagealloc and padart.bin are in the PugRpgRuntime
- * repo, which VxAce3DS and RpgMV3DS both build from (PUG_DIR in the Makefile). Only this
- * header and host.c are this engine's own. */
+/* What the shared code (the PugRpgRuntime repo, PUG_DIR in the Makefile) needs from the engine it runs in. */
 #include <3ds.h>
 #include <stdbool.h>
 
 #include "panelfont_bin.h"   /* VL Gothic, cut down to ASCII */
 #include "quickjs.h"
 
+#define HOST_NAME "RpgMV3DS"
+#define HOST_GAMES "MV"
 #define HOST_DIR "sdmc:/rpgcia/rpgmv3ds"   /* loading times, autoinput.txt */
+#define HOST_SECOND_LOG "watchdog"   /* kept from earlier launches like log.txt */
+/* Linear (GPU) memory (start.c): drawing is on the CPU for now, so it only needs the screen buffers. */
+#define HOST_LINEAR     (6 * 1024 * 1024)   /* 64 MB memory mode */
+#define HOST_LINEAR_BIG (6 * 1024 * 1024)   /* 124 MB */
 #define host_font panelfont_bin
 #define HOST_ZOOM 0                        /* no map zoom here: the map and the windows end up in one canvas */
 static inline float host_zoom_factor(int zoom) { (void)zoom; return 1; }
@@ -40,3 +42,6 @@ void host_draw_notice(u8* fb);
 
 /* Adds controls / gamepad / needPresent / loaded to RT (browser.js calls them). */
 void host_js_init(JSContext* ctx, JSValueConst rt_obj);
+
+/* The loading screen is over. */
+static inline void host_loading_done(void) {}

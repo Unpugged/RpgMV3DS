@@ -11,7 +11,9 @@
 
 #include "heap.h"
 #include "js.h"
+#include "heapcheck.h"
 #include "log.h"
+#include "start.h"
 #include "boot_js.h"
 #include "browser_js.h"
 #include "canvas.h"
@@ -21,7 +23,7 @@ extern u32 __ctru_heap_size;
 
 void lazyjson_init(JSContext* ctx, JSValueConst rt_obj);
 
-extern char game_root[256], save_dir[256];   /* main.c */
+extern char game_root[256];   /* main.c */
 
 static JSRuntime* rt;
 static JSContext* ctx;
@@ -660,6 +662,7 @@ static void main_loop(void)
 		JS_FreeValue(ctx, r);
 		run_jobs();
 		log_screen_update();
+		heapcheck("at the end of a frame");
 		gspWaitForVBlank();
 	}
 	host_input_stop();
