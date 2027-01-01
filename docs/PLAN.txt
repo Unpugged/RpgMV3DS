@@ -147,8 +147,14 @@ Budget, from VxAce3DS on this console: ~124 MB after the memory raise,
   M2  All engine JS and all plugins load without exceptions (stubs log
       every missing API they are asked for). Heap use logged per data file.
       A PC build of the JS side makes this loop seconds, not 20 minutes.
-  M3  The title screen renders on the top screen.
+  M3  The title screen renders on the top screen, with its command window
+      (the main menu). First hardware test happens here, not before.
   M4  The title music plays. (The standing target.)
+
+Testing: M0-M3 run in Azahar only, with its window hidden and audio muted
+(runtime/tools/run_azahar.ps1). The runtime can save a screenshot of its own
+top screen to the SD card, so progress can be checked without showing the
+window. Hardware CIAs start once a game reaches its main menu.
   M5  New Game: the first map, walking, a message window.
   M6  Speed work with the profiler; then the other three games.
 

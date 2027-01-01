@@ -4,7 +4,7 @@ An RPG Maker MV runtime for the New 3DS. It is packaged into installable CIAs by
 [RpgPug](https://github.com/Unpugged/RpgPug), alongside its VX Ace sibling
 [VxAce3DS](https://github.com/Unpugged/VxAce3DS).
 
-**Status: early work.** Nothing runs yet. See [docs/PLAN.txt](docs/PLAN.txt) for the plan and
+**Status: early work.** The runtime boots QuickJS on the 3DS; no game runs yet. See [docs/PLAN.txt](docs/PLAN.txt) for the plan and
 [TEST_RESULTS.md](TEST_RESULTS.md) for hardware tests.
 
 ## How it works
