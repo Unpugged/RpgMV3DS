@@ -58,3 +58,5 @@ After changing QuickJS again, regenerate the patch from `third_party/quickjs/` a
 
 Line endings: the patch is LF, so `build.sh` checks QuickJS out with `core.autocrlf=false`. A
 checkout from before that (CRLF files) makes `git diff` rewrite whole files: convert them to LF first.
+- **Performance recorder** (`quickjs.c`): includes `source/perf_quickjs.h` at its end, which reads the call stack from the
+  engine's private structures, and `JS_RunGC` marks garbage collection for it.

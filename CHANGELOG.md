@@ -5,6 +5,8 @@ committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.m
 
 ## Unreleased
 
+- Test builds can record where the time goes (the Record button; `perf_quickjs.h` reads the JavaScript call stack, and
+  `perf_names.c` takes names like `Game_Map.update` from the scripts). Run in Azahar with Fear & Hunger, not on hardware yet.
 - Start-up, closing, the log and the build and emulator scripts come from PugRpgRuntime. After pulling this, delete
   `runtime/build` once: its old dependency files point at the moved sources.
 - New from that: the log says which step of closing it is at, warns about the 64 MB memory mode, and `HEAPCHECK=1` works.
