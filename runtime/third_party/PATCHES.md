@@ -55,8 +55,8 @@ After changing QuickJS again, regenerate the patch from `third_party/quickjs/` a
   9 decimal digits, or `0x` with up to 7 hex digits, converts directly (exact in an int32) instead of
   through a C string and the full-precision parser. Obfuscated plugins index their name tables with
   `'0x1f' - 0` on every property access: 1.8 us now.
+- **Performance recorder** (`quickjs.c`): includes `source/perf_quickjs.h` at its end, which reads the call stack from the
+  engine's private structures, and `JS_RunGC` marks garbage collection for it.
 
 Line endings: the patch is LF, so `build.sh` checks QuickJS out with `core.autocrlf=false`. A
 checkout from before that (CRLF files) makes `git diff` rewrite whole files: convert them to LF first.
-- **Performance recorder** (`quickjs.c`): includes `source/perf_quickjs.h` at its end, which reads the call stack from the
-  engine's private structures, and `JS_RunGC` marks garbage collection for it.
