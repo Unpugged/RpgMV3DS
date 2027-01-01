@@ -192,6 +192,8 @@ eval() appears 274 times (notetags, formulas, plugin parameters).
   1. DECIDED: Fear & Hunger is the test game.
   2. DECIDED: copy the shared code from VxAce3DS for now. Revisit a shared
      submodule only once a game loads (see 11).
+     REPLACED 2026-12-31: the shared code gets its own repo, PugRpgRuntime.
+     Its README has the steps.
   3. DECIDED: the architecture in 2 (game JS unchanged on a native fake
      browser).
   4. DECIDED: plain `git commit` as the user, no co-author line, in every
@@ -245,6 +247,9 @@ milestones on it.
 
 11. SHARED CODE WITH VXACE3DS: HOW MUCH OVERLAP?
 ------------------------------------------------
+(Written 2026-12-15. Since 2026-12-31 this is the PugRpgRuntime project; the
+numbers below are from before RpgMV3DS had its own drawing code.)
+
 VxAce3DS runtime: ~15,000 lines of C + ~2,900 lines of Ruby. Measured by
 how tied each file is to mruby:
 
