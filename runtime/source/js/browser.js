@@ -826,17 +826,70 @@
     };
 
     // ---- storage --------------------------------------------------------------------------------
-    function makeStorage(file) {
-        var data = {}, dirty = false;
+    // The PC's save files (save/file1.rpgsave, global.rpgsave) hold the same text MV keeps in localStorage. A save
+    // that isn't in localStorage is looked for among the ones copied to the SD card, then the ones in the CIA
+    // (RpgPug puts them there when asked). They are only read: the game's own saves go to localStorage.
+    function makePcSaves(dirs) {
+        var cache = {};
+        function nameOf(k) {
+            var m = /^RPG File([0-9]+)$/.exec(k);
+            return m ? 'file' + m[1] + '.rpgsave' : k === 'RPG Global' ? 'global.rpgsave' : null;
+        }
+        function read(dir, k) {
+            var path = dir + nameOf(k);
+            if (!(path in cache)) cache[path] = RT.fileSize(path) >= 0 ? RT.readText(path) : null;
+            return cache[path];
+        }
+        function dirOf(k) {
+            for (var i = 0; nameOf(k) && i < dirs.length; i++) if (read(dirs[i], k)) return dirs[i];
+            return null;
+        }
+        function parse(text) {
+            try { return text && JSON.parse(LZString.decompressFromBase64(text)) || []; }
+            catch (e) { console.error('global.rpgsave is damaged: ' + e); return []; }
+        }
+        return {
+            get: function (k) { var d = dirOf(k); return d ? read(d, k) : null; },
+            // The list of saves: own (the 3DS's list), plus the PC saves in slots the 3DS hasn't used (isOwn).
+            mergeList: function (own, isOwn) {
+                var lists = dirs.map(function (d) { return parse(read(d, 'RPG Global')); });
+                var n = Math.max.apply(null, lists.map(function (l) { return l.length; }));
+                var list = null;
+                for (var i = 1; i < n; i++) {
+                    var d = isOwn('RPG File' + i) ? null : dirOf('RPG File' + i);
+                    var entry = d && lists[dirs.indexOf(d)][i];
+                    if (!entry) continue;
+                    list = list || parse(own);
+                    while (list.length < i) list.push(null);
+                    list[i] = entry;
+                }
+                return list ? LZString.compressToBase64(JSON.stringify(list)) : own;
+            }
+        };
+    }
+    function makeStorage(file, pcSaves) {
+        var data = {}, dirty = false, list;   // data[k] null: a PC save the game deleted
+        function isOwn(k) { return Object.prototype.hasOwnProperty.call(data, k); }
         if (file) {
             var text = RT.readText(file);
             if (text) { try { data = JSON.parse(text) || {}; } catch (e) { console.error('localStorage file is damaged: ' + e); } }
         }
         var st = {
-            getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
-            setItem: function (k, v) { data[String(k)] = String(v); dirty = true; },
-            removeItem: function (k) { delete data[String(k)]; dirty = true; },
-            clear: function () { data = {}; dirty = true; },
+            getItem: function (k) {
+                k = String(k);
+                if (pcSaves && k === 'RPG Global') {
+                    if (list === undefined) list = pcSaves.mergeList(isOwn(k) ? data[k] : null, isOwn);
+                    return list;
+                }
+                return isOwn(k) ? data[k] : pcSaves ? pcSaves.get(k) : null;
+            },
+            setItem: function (k, v) { data[String(k)] = String(v); dirty = true; list = undefined; },
+            removeItem: function (k) {
+                k = String(k);
+                if (pcSaves && pcSaves.get(k)) data[k] = null; else delete data[k];
+                dirty = true; list = undefined;
+            },
+            clear: function () { data = {}; dirty = true; list = undefined; },
             key: function (i) { return Object.keys(data)[i] || null; },
             _flush: function () {
                 if (!dirty || !file) return;
@@ -847,7 +900,8 @@
         Object.defineProperty(st, 'length', { get: function () { return Object.keys(data).length; } });
         return st;
     }
-    var localStore = makeStorage(RT.saveDir + '/localStorage.json');
+    var localStore = makeStorage(RT.saveDir + '/localStorage.json',
+        makePcSaves([RT.saveDir + '/save/', RT.gameRoot + 'save/']));
     global.localStorage = localStore;
     global.sessionStorage = makeStorage(null);
 
