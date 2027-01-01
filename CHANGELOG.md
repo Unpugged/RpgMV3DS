@@ -3,6 +3,11 @@
 What changed in the RpgMV3DS runtime, newest first. Every change gets a line here when it is
 committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.md).
 
+## Unreleased
+
+- Built from PugRpgRuntime: the bottom screen, loading screen, screenshots, save folder and memory allocators are no longer
+  copies here. The compiled code is identical to before. Line 1 of the log also names the shared code's commit.
+
 ## Stable mv-v3 (2026-12-31)
 
 Fear & Hunger loads a packed PC save in Azahar. This version has not been run on hardware yet; `stable-mv-v2` has.

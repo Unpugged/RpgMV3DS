@@ -16,8 +16,8 @@ JavaScript unchanged on [QuickJS-ng](https://github.com/quickjs-ng/quickjs), and
 underneath with native code for the 3DS: a PIXI subset drawn with citro3d, canvas drawing for bitmaps,
 audio, input, and the few DOM pieces MV touches.
 
-What this runtime has in common with VxAce3DS will move to [PugRpgRuntime](https://github.com/Unpugged/PugRpgRuntime)
-step by step. Until then the shared files are copies.
+What this runtime has in common with VxAce3DS moves to [PugRpgRuntime](https://github.com/Unpugged/PugRpgRuntime) step by
+step. Building needs that repo next to this one, as in RpgPug, or `make PUG_DIR=<path>`.
 
 Game files are never modified. Work that can be done ahead of time (decrypting assets, packing files,
 precompiling scripts) is done by RpgPug on the PC.
