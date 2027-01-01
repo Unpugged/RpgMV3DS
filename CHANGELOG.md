@@ -3,7 +3,9 @@
 What changed in the RpgMV3DS runtime, newest first. Every change gets a line here when it is
 committed. Test builds and their results are in [TEST_RESULTS.md](TEST_RESULTS.md).
 
-## Unreleased (on master)
+## Stable mv-v3 (2026-12-31)
+
+Fear & Hunger loads a packed PC save in Azahar. This version has not been run on hardware yet; `stable-mv-v2` has.
 
 - PC saves work like in VxAce3DS: a save the 3DS doesn't have is taken from the SD card (`save/file1.rpgsave` in the
   game's save folder) or from the CIA, and shows up in the save list. The 3DS's own save always wins.
