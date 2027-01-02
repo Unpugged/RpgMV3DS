@@ -93,7 +93,7 @@ index 49c474c..731995c 100644
      if (s->stack_buf != s->static_stack_buf)
          lre_realloc(s->opaque, s->stack_buf, 0);
 diff --git a/quickjs.c b/quickjs.c
-index 8cbc85e..26ac52f 100644
+index 8cbc85e..ff9857c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -560,6 +560,12 @@ enum {
@@ -279,7 +279,25 @@ index 8cbc85e..26ac52f 100644
      /* add in hash table */
      hash_mask = sh->prop_hash_mask;
      h = hash_atom(atom, hash_mask);
-@@ -8669,7 +8775,8 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
+@@ -7484,6 +7590,9 @@ static void gc_free_cycles(JSRuntime *rt)
+ 
+ void JS_RunGC(JSRuntime *rt)
+ {
++    extern const char* volatile perf_where; /* RpgMV3DS */
++    const char* was = perf_where;
++    perf_where = "(garbage collection)";
+     /* decrement the reference of the children of each object. mark =
+        1 after this pass. */
+     gc_decref(rt);
+@@ -7493,6 +7602,7 @@ void JS_RunGC(JSRuntime *rt)
+ 
+     /* free the GC objects in a cycle */
+     gc_free_cycles(rt);
++    perf_where = was;
+ }
+ 
+ /* Return false if not an object or if the object has already been
+@@ -8669,7 +8779,8 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
      return 0;
  }
  
@@ -289,7 +307,7 @@ index 8cbc85e..26ac52f 100644
  {
      if (unlikely(--ctx->interrupt_counter <= 0)) {
          return __js_poll_interrupts(ctx);
-@@ -10159,6 +10266,7 @@ static JSProperty *add_property(JSContext *ctx,
+@@ -10159,6 +10270,7 @@ static JSProperty *add_property(JSContext *ctx,
      JSShape *sh, *new_sh;
  
      if (unlikely(p->is_prototype)) {
@@ -297,7 +315,7 @@ index 8cbc85e..26ac52f 100644
          /* track addition of small integer properties to
             Array.prototype and Object.prototype */
          if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
-@@ -11207,6 +11315,8 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
+@@ -11207,6 +11319,8 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
              sh->is_hashed = false;
          }
      }
@@ -306,7 +324,7 @@ index 8cbc85e..26ac52f 100644
      return 0;
  }
  
-@@ -13999,6 +14109,31 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
+@@ -13999,6 +14113,31 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
              const char *p;
              size_t len;
  
@@ -338,7 +356,7 @@ index 8cbc85e..26ac52f 100644
              str = JS_ToCStringLen(ctx, &len, val);
              JS_FreeValue(ctx, val);
              if (!str)
-@@ -19572,27 +19707,33 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19572,27 +19711,33 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
  
                  obj = sp[-1];
                  if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
@@ -392,7 +410,7 @@ index 8cbc85e..26ac52f 100644
                          }
                      }
                  } else {
-@@ -19620,27 +19761,33 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19620,27 +19765,33 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
  
                  obj = sp[-1];
                  if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
@@ -446,7 +464,7 @@ index 8cbc85e..26ac52f 100644
                          }
                      }
                  } else {
-@@ -19669,12 +19816,24 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19669,12 +19820,24 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                  obj = sp[-2];
                  if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                      p = JS_VALUE_GET_OBJ(obj);
@@ -471,7 +489,7 @@ index 8cbc85e..26ac52f 100644
                          set_value(ctx, &pr->u.value, sp[-1]);
                      } else {
                          goto put_field_slow_path;
-@@ -49678,6 +49837,41 @@ exception:
+@@ -49678,6 +49841,41 @@ exception:
      return JS_EXCEPTION;
  }
  
@@ -513,7 +531,7 @@ index 8cbc85e..26ac52f 100644
  static JSValue js_regexp_toString(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
  {
-@@ -49888,6 +50082,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -49888,6 +50086,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
              }
          }
          index = (capture[0] - str_buf) >> shift;
@@ -532,7 +550,7 @@ index 8cbc85e..26ac52f 100644
          props[0].u.value = js_int32(capture_count); // length
          props[1].u.value = js_int32(index);         // index
          props[2].u.value = str_val;                 // input
-@@ -50127,6 +50333,14 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
+@@ -50127,6 +50337,14 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
      method = JS_GetProperty(ctx, r, JS_ATOM_exec);
      if (JS_IsException(method))
          return method;
@@ -547,7 +565,7 @@ index 8cbc85e..26ac52f 100644
      if (JS_IsFunction(ctx, method)) {
          ret = JS_CallFree(ctx, method, r, 1, &s);
          if (JS_IsException(ret))
-@@ -50175,10 +50389,7 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
+@@ -50175,10 +50393,7 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(S))
          goto exception;
  
@@ -559,7 +577,7 @@ index 8cbc85e..26ac52f 100644
      if (JS_IsException(flags))
          goto exception;
      p = JS_VALUE_GET_STRING(flags);
-@@ -50510,10 +50721,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -50510,10 +50725,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
          rp = JS_VALUE_GET_STRING(rep_val);
      }
  
@@ -571,7 +589,7 @@ index 8cbc85e..26ac52f 100644
      if (JS_IsException(flags))
          goto exception;
      p = JS_VALUE_GET_STRING(flags);
-@@ -50745,7 +50953,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -50745,7 +50957,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
      ctor = JS_SpeciesConstructor(ctx, rx, ctx->regexp_ctor);
      if (JS_IsException(ctor))
          goto exception;
@@ -580,7 +598,7 @@ index 8cbc85e..26ac52f 100644
      if (JS_IsException(flags))
          goto exception;
      strp = JS_VALUE_GET_STRING(flags);
-@@ -50851,9 +51059,60 @@ done:
+@@ -50851,9 +51063,60 @@ done:
      return A;
  }
  
@@ -641,6 +659,15 @@ index 8cbc85e..26ac52f 100644
  };
  
  static const JSCFunctionListEntry js_regexp_proto_funcs[] = {
+@@ -65023,6 +65286,8 @@ uintptr_t js_std_cmd(int cmd, ...) {
+     return rv;
+ }
+ 
++#include "perf_quickjs.h" /* RpgMV3DS: the performance recorder */
++
+ #undef malloc
+ #undef free
+ #undef realloc
 diff --git a/quickjs.h b/quickjs.h
 index 1324066..365f013 100644
 --- a/quickjs.h

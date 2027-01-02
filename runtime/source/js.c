@@ -13,6 +13,7 @@
 #include "js.h"
 #include "heapcheck.h"
 #include "log.h"
+#include "perf.h"
 #include "start.h"
 #include "boot_js.h"
 #include "browser_js.h"
@@ -28,6 +29,7 @@ extern char game_root[256];   /* main.c */
 static JSRuntime* rt;
 static JSContext* ctx;
 void js_collect_garbage(void);
+void perf_quickjs_context(JSContext* ctx);   /* perf_quickjs.h */
 
 /* Watchdog: when one frame runs long, say where. */
 volatile const char* native_op = "";       /* canvas.c sets this around slow native work */
@@ -643,6 +645,7 @@ static void main_loop(void)
 		return;
 	}
 	int errors = 0;
+	perf_quickjs_context(ctx);
 	host_input_start();
 	watchdog_run = true;
 	watchdog_thread = threadCreate(watchdog_main, NULL, 32 * 1024, 0x18, -2, false);
@@ -650,6 +653,7 @@ static void main_loop(void)
 	{
 		host_input_frame();
 		frame_start = osGetTime();
+		u64 t0 = svcGetSystemTick();
 		JSValue r = JS_Call(ctx, frame, global, 0, NULL);
 		frame_start = 0;
 		collect_if_needed();
@@ -663,8 +667,14 @@ static void main_loop(void)
 		run_jobs();
 		log_screen_update();
 		heapcheck("at the end of a frame");
+		u64 t1 = svcGetSystemTick();
+		perf_where = "(waiting for the screen)";
 		gspWaitForVBlank();
+		perf_where = NULL;
+		perf_frame(&(PerfFrame){ .script = t1 - t0, .wait = svcGetSystemTick() - t1 });
 	}
+	perf_exit();
+	perf_quickjs_context(NULL);
 	host_input_stop();
 	log_flush();
 	watchdog_run = false;
